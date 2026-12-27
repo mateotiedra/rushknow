@@ -5,12 +5,19 @@ window.rushknow-overlay-window {
 .rushknow-overlay {
     background-color: rgba(18, 20, 27, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.13);
-    border-radius: 20px;
-    padding: 8px 10px;
+    border-radius: 16px;
+    padding: 6px 8px 8px 8px;
     color: #e6e9f2;
     font-family: "Inter", "Cantarell", "Noto Sans", sans-serif;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-    transition: border-color 180ms ease, background-color 180ms ease;
+    opacity: 0.45;
+    transition: opacity 180ms ease, border-color 180ms ease, background-color 180ms ease;
+}
+
+.rushknow-overlay:hover,
+.rushknow-overlay.is-hovered,
+.rushknow-overlay.state-nudging {
+    opacity: 1.0;
 }
 
 .rushknow-overlay.state-idle {
@@ -34,16 +41,42 @@ window.rushknow-overlay-window {
     border-color: rgba(224, 175, 104, 0.5);
 }
 
+.rushknow-overlay-header {
+    margin-bottom: 2px;
+}
+
 .rushknow-drag-handle {
     color: rgba(230, 233, 242, 0.55);
-    font-size: 13px;
-    padding: 6px 8px;
-    border-radius: 10px;
+    font-size: 12px;
+    padding: 2px 6px;
+    border-radius: 8px;
 }
 
 .rushknow-drag-handle:hover {
     color: rgba(230, 233, 242, 0.95);
     background-color: rgba(255, 255, 255, 0.08);
+}
+
+.rushknow-btn-close-corner {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: rgba(230, 233, 242, 0.65);
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0px 4px;
+    font-size: 11px;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.rushknow-btn-close-corner:hover {
+    background: rgba(247, 118, 142, 0.28);
+    border-color: rgba(247, 118, 142, 0.55);
+    color: #ffffff;
+}
+
+.rushknow-btn-close-corner:active {
+    background: rgba(247, 118, 142, 0.42);
 }
 
 window.rushknow-drag-canvas {
@@ -152,18 +185,14 @@ window.rushknow-drag-canvas {
     background: rgba(247, 118, 142, 0.3);
 }
 
-.rushknow-btn-quit {
-    color: rgba(230, 233, 242, 0.72);
+.rushknow-session-state-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: #e6e9f2;
 }
 
-.rushknow-btn-quit:hover {
-    background: rgba(247, 118, 142, 0.28);
-    border-color: rgba(247, 118, 142, 0.55);
-    color: #ffffff;
-}
-
-.rushknow-btn-quit:active {
-    background: rgba(247, 118, 142, 0.42);
+.rushknow-session-card.state-nudging {
+    border-color: rgba(247, 118, 142, 0.75);
 }
 
 /* Settings window */

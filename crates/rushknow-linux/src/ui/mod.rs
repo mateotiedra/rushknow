@@ -3,7 +3,105 @@ pub mod settings;
 pub mod transcript;
 
 use gtk4::gdk::Display;
+use gtk4::prelude::WidgetExt;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION};
+use rushknow_core::session::SessionState;
+
+const SESSION_STATE_CLASSES: [&str; 5] = [
+    "state-idle",
+    "state-listening",
+    "state-speaking",
+    "state-nudging",
+    "state-paused",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptIndicatorState {
+    Disabled,
+    Idle,
+    Transcribing,
+    Error,
+}
+
+impl TranscriptIndicatorState {
+    pub fn css_class(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled | Self::Idle => None,
+            Self::Transcribing => Some("rushknow-btn-transcribing"),
+            Self::Error => Some("rushknow-btn-error"),
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Disabled => "Transcript (désactivé dans les réglages)",
+            Self::Idle => "Voir le transcript",
+            Self::Transcribing => "Transcript (transcription en cours...)",
+            Self::Error => "Transcript (erreur récente, cliquer pour voir)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionUiState {
+    pub css_class: &'static str,
+    pub label: &'static str,
+    pub compact_toggle_icon: &'static str,
+    pub menu_toggle_label: &'static str,
+    pub stop_enabled: bool,
+}
+
+pub fn session_ui_state(state: SessionState) -> SessionUiState {
+    match state {
+        SessionState::Idle => SessionUiState {
+            css_class: "state-idle",
+            label: "Prêt",
+            compact_toggle_icon: "▶",
+            menu_toggle_label: "▶ Démarrer",
+            stop_enabled: false,
+        },
+        SessionState::Listening => SessionUiState {
+            css_class: "state-listening",
+            label: "Écoute",
+            compact_toggle_icon: "⏸",
+            menu_toggle_label: "⏸ Pause",
+            stop_enabled: true,
+        },
+        SessionState::Speaking => SessionUiState {
+            css_class: "state-speaking",
+            label: "Parole",
+            compact_toggle_icon: "⏸",
+            menu_toggle_label: "⏸ Pause",
+            stop_enabled: true,
+        },
+        SessionState::Nudging => SessionUiState {
+            css_class: "state-nudging",
+            label: "Relance",
+            compact_toggle_icon: "⏸",
+            menu_toggle_label: "⏸ Pause",
+            stop_enabled: true,
+        },
+        SessionState::Paused => SessionUiState {
+            css_class: "state-paused",
+            label: "En pause",
+            compact_toggle_icon: "▶",
+            menu_toggle_label: "▶ Reprendre",
+            stop_enabled: true,
+        },
+    }
+}
+
+/// Applies `target_class` idempotently so periodic ticks do not restart CSS transitions.
+pub fn apply_session_state_class(widget: &impl WidgetExt, target_class: &str) {
+    for class in SESSION_STATE_CLASSES {
+        if class != target_class && widget.has_css_class(class) {
+            widget.remove_css_class(class);
+        }
+    }
+    if !widget.has_css_class(target_class) {
+        widget.add_css_class(target_class);
+    }
+}
 
 pub fn load_css() {
     let provider = CssProvider::new();
@@ -15,5 +113,72 @@ pub fn load_css() {
             &provider,
             STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_indicator_state_maps_css_and_tooltips() {
+        assert_eq!(TranscriptIndicatorState::Disabled.css_class(), None);
+        assert_eq!(TranscriptIndicatorState::Idle.css_class(), None);
+        assert_eq!(
+            TranscriptIndicatorState::Transcribing.css_class(),
+            Some("rushknow-btn-transcribing")
+        );
+        assert_eq!(
+            TranscriptIndicatorState::Error.css_class(),
+            Some("rushknow-btn-error")
+        );
+        assert!(TranscriptIndicatorState::Disabled
+            .tooltip()
+            .contains("désactivé"));
+        assert!(TranscriptIndicatorState::Idle.tooltip().contains("Voir"));
+        assert!(TranscriptIndicatorState::Transcribing
+            .tooltip()
+            .contains("en cours"));
+        assert!(TranscriptIndicatorState::Error
+            .tooltip()
+            .contains("erreur"));
+    }
+
+    #[test]
+    fn session_ui_state_maps_all_variants() {
+        let idle = session_ui_state(SessionState::Idle);
+        assert_eq!(idle.css_class, "state-idle");
+        assert_eq!(idle.label, "Prêt");
+        assert_eq!(idle.compact_toggle_icon, "▶");
+        assert_eq!(idle.menu_toggle_label, "▶ Démarrer");
+        assert!(!idle.stop_enabled);
+
+        let listening = session_ui_state(SessionState::Listening);
+        assert_eq!(listening.css_class, "state-listening");
+        assert_eq!(listening.label, "Écoute");
+        assert_eq!(listening.compact_toggle_icon, "⏸");
+        assert_eq!(listening.menu_toggle_label, "⏸ Pause");
+        assert!(listening.stop_enabled);
+
+        let speaking = session_ui_state(SessionState::Speaking);
+        assert_eq!(speaking.css_class, "state-speaking");
+        assert_eq!(speaking.label, "Parole");
+        assert_eq!(speaking.compact_toggle_icon, "⏸");
+        assert_eq!(speaking.menu_toggle_label, "⏸ Pause");
+        assert!(speaking.stop_enabled);
+
+        let nudging = session_ui_state(SessionState::Nudging);
+        assert_eq!(nudging.css_class, "state-nudging");
+        assert_eq!(nudging.label, "Relance");
+        assert_eq!(nudging.compact_toggle_icon, "⏸");
+        assert_eq!(nudging.menu_toggle_label, "⏸ Pause");
+        assert!(nudging.stop_enabled);
+
+        let paused = session_ui_state(SessionState::Paused);
+        assert_eq!(paused.css_class, "state-paused");
+        assert_eq!(paused.label, "En pause");
+        assert_eq!(paused.compact_toggle_icon, "▶");
+        assert_eq!(paused.menu_toggle_label, "▶ Reprendre");
+        assert!(paused.stop_enabled);
     }
 }

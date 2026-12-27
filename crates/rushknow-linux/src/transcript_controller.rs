@@ -12,7 +12,7 @@ use crate::transcript::{
     find_latest_transcript, make_session_file_path, resolve_transcripts_dir, TranscriptEvent,
     TranscriptWorker,
 };
-use crate::ui::overlay::TranscriptIndicatorState;
+use crate::ui::TranscriptIndicatorState;
 use crate::ui::transcript::TranscriptViewState;
 
 /// Coordinates speech segmentation, background STT requests, and viewer state

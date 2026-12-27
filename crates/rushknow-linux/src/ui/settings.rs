@@ -8,13 +8,15 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, Box as GtkBox, Button, Entry, Label, Orientation, PasswordEntry,
-    PolicyType, ScrolledWindow, Switch, TextView, ToggleButton, Window, WrapMode,
+    PolicyType, ProgressBar, ScrolledWindow, Switch, TextView, ToggleButton, Window, WrapMode,
 };
 use rushknow_core::config::{
     TranscriptionConfig, DEFAULT_TRANSCRIPTION_API_URL, DEFAULT_TRANSCRIPTION_MODEL,
 };
 use rushknow_core::preset::Preset;
+use rushknow_core::session::SessionState;
 
+use super::{apply_session_state_class, session_ui_state, TranscriptIndicatorState};
 use crate::transcript::client::check_server_connection;
 use crate::transcript::default_transcripts_dir;
 
@@ -39,6 +41,8 @@ impl Default for AudioDiagnostics {
 
 #[derive(Clone)]
 pub struct SettingsCallbacks {
+    pub on_toggle: Rc<dyn Fn()>,
+    pub on_stop: Rc<dyn Fn()>,
     pub on_preset_change: Rc<dyn Fn(Preset)>,
     pub on_transcription_change: Rc<dyn Fn(TranscriptionConfig)>,
     pub on_open_transcript: Rc<dyn Fn()>,
@@ -48,6 +52,12 @@ pub struct SettingsCallbacks {
 
 pub struct SettingsWindow {
     window: Window,
+    session_card: GtkBox,
+    state_label: Label,
+    budget_bar: ProgressBar,
+    toggle_btn: Button,
+    stop_btn: Button,
+    transcript_btn: Button,
 }
 
 impl SettingsWindow {
@@ -60,9 +70,9 @@ impl SettingsWindow {
     ) -> Self {
         let window = Window::builder()
             .application(app)
-            .title("Réglages Rushknow")
+            .title("Rushknow")
             .default_width(450)
-            .default_height(660)
+            .default_height(720)
             .resizable(true)
             .modal(false)
             .build();
@@ -71,10 +81,75 @@ impl SettingsWindow {
         let root = GtkBox::new(Orientation::Vertical, 14);
         root.add_css_class("rushknow-settings-root");
 
-        let title = Label::new(Some("Réglages Rushknow"));
+        let title = Label::new(Some("Rushknow"));
         title.set_halign(Align::Start);
         title.add_css_class("rushknow-settings-title");
         root.append(&title);
+
+        // Live session controls section
+        let session_header = Label::new(Some("SESSION"));
+        session_header.set_halign(Align::Start);
+        session_header.add_css_class("rushknow-section-label");
+        root.append(&session_header);
+
+        let session_card = GtkBox::new(Orientation::Vertical, 10);
+        session_card.add_css_class("rushknow-card");
+        session_card.add_css_class("rushknow-session-card");
+        session_card.add_css_class("state-idle");
+
+        let status_row = GtkBox::new(Orientation::Horizontal, 8);
+        let state_dot = GtkBox::new(Orientation::Horizontal, 0);
+        state_dot.add_css_class("rushknow-state-dot");
+        state_dot.set_halign(Align::Center);
+        state_dot.set_valign(Align::Center);
+        let state_label = Label::new(Some("Prêt"));
+        state_label.add_css_class("rushknow-session-state-label");
+        state_label.set_halign(Align::Start);
+        status_row.append(&state_dot);
+        status_row.append(&state_label);
+        session_card.append(&status_row);
+
+        let budget_bar = ProgressBar::new();
+        budget_bar.add_css_class("rushknow-budget");
+        budget_bar.set_orientation(Orientation::Horizontal);
+        budget_bar.set_hexpand(true);
+        budget_bar.set_size_request(-1, 8);
+        session_card.append(&budget_bar);
+
+        let controls_row = GtkBox::new(Orientation::Horizontal, 8);
+        let toggle_btn = Button::with_label("▶ Démarrer");
+        toggle_btn.add_css_class("rushknow-btn");
+        toggle_btn.add_css_class("rushknow-btn-primary");
+        toggle_btn.set_hexpand(true);
+        toggle_btn.set_tooltip_text(Some("Démarrer / Pause"));
+        {
+            let on_toggle = Rc::clone(&callbacks.on_toggle);
+            toggle_btn.connect_clicked(move |_| (on_toggle)());
+        }
+        controls_row.append(&toggle_btn);
+
+        let stop_btn = Button::with_label("■ Arrêter");
+        stop_btn.add_css_class("rushknow-btn");
+        stop_btn.add_css_class("rushknow-btn-stop");
+        stop_btn.set_sensitive(false);
+        stop_btn.set_tooltip_text(Some("Arrêter la session"));
+        {
+            let on_stop = Rc::clone(&callbacks.on_stop);
+            stop_btn.connect_clicked(move |_| (on_stop)());
+        }
+        controls_row.append(&stop_btn);
+
+        let transcript_btn = Button::with_label("📝 Transcript");
+        transcript_btn.add_css_class("rushknow-btn");
+        transcript_btn.set_tooltip_text(Some("Voir le transcript"));
+        {
+            let on_open_transcript = Rc::clone(&callbacks.on_open_transcript);
+            transcript_btn.connect_clicked(move |_| (on_open_transcript)());
+        }
+        controls_row.append(&transcript_btn);
+
+        session_card.append(&controls_row);
+        root.append(&session_card);
 
         // Preset selector section
         let preset_header = Label::new(Some("PROFIL DE DIFFICULTÉ"));
@@ -217,7 +292,39 @@ impl SettingsWindow {
         window.set_child(Some(&scroller));
         window.present();
 
-        Self { window }
+        Self {
+            window,
+            session_card,
+            state_label,
+            budget_bar,
+            toggle_btn,
+            stop_btn,
+            transcript_btn,
+        }
+    }
+
+    pub fn update_session(&self, state: SessionState, budget_ratio: f64) {
+        let meta = session_ui_state(state);
+        apply_session_state_class(&self.session_card, meta.css_class);
+        self.state_label.set_text(meta.label);
+        self.toggle_btn.set_label(meta.menu_toggle_label);
+        self.stop_btn.set_sensitive(meta.stop_enabled);
+        self.budget_bar.set_fraction(budget_ratio.clamp(0.0, 1.0));
+    }
+
+    pub fn update_transcript_indicator(&self, state: TranscriptIndicatorState) {
+        let target = state.css_class();
+        for class in ["rushknow-btn-transcribing", "rushknow-btn-error"] {
+            if target != Some(class) && self.transcript_btn.has_css_class(class) {
+                self.transcript_btn.remove_css_class(class);
+            }
+        }
+        if let Some(css_class) = target {
+            if !self.transcript_btn.has_css_class(css_class) {
+                self.transcript_btn.add_css_class(css_class);
+            }
+        }
+        self.transcript_btn.set_tooltip_text(Some(state.tooltip()));
     }
 
     pub fn is_visible(&self) -> bool {

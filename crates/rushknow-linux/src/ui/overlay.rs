@@ -6,12 +6,14 @@ use gtk4::gdk::{Cursor, Display};
 use gtk4::graphene::Point;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, Fixed, GestureDrag, Label,
-    Orientation, ProgressBar, Window,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, EventControllerMotion, Fixed,
+    GestureDrag, Label, Orientation, Window,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use rushknow_core::config::{OverlayEdge, OverlayPosition};
 use rushknow_core::session::SessionState;
+
+use super::{apply_session_state_class, session_ui_state};
 
 const EDGE_MARGIN: i32 = 12;
 const FALLBACK_SCREEN_W: f64 = 1920.0;
@@ -19,44 +21,15 @@ const FALLBACK_SCREEN_H: f64 = 1080.0;
 
 // Approximate rendered pill dimensions used for edge alignment and preview sizing
 // before a widget has been allocated in a given orientation.
-const VERTICAL_PILL_W: f64 = 68.0;
-const VERTICAL_PILL_H: f64 = 316.0;
-const HORIZONTAL_PILL_W: f64 = 356.0;
-const HORIZONTAL_PILL_H: f64 = 52.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TranscriptIndicatorState {
-    Disabled,
-    Idle,
-    Transcribing,
-    Error,
-}
-
-impl TranscriptIndicatorState {
-    pub fn css_class(self) -> Option<&'static str> {
-        match self {
-            Self::Disabled | Self::Idle => None,
-            Self::Transcribing => Some("rushknow-btn-transcribing"),
-            Self::Error => Some("rushknow-btn-error"),
-        }
-    }
-
-    pub fn tooltip(self) -> &'static str {
-        match self {
-            Self::Disabled => "Transcript (désactivé dans les réglages)",
-            Self::Idle => "Voir le transcript",
-            Self::Transcribing => "Transcript (transcription en cours...)",
-            Self::Error => "Transcript (erreur récente, cliquer pour voir)",
-        }
-    }
-}
+const VERTICAL_PILL_W: f64 = 72.0;
+const VERTICAL_PILL_H: f64 = 150.0;
+const HORIZONTAL_PILL_W: f64 = 170.0;
+const HORIZONTAL_PILL_H: f64 = 70.0;
 
 #[derive(Clone)]
 pub struct OverlayCallbacks {
     pub on_toggle: Rc<dyn Fn()>,
-    pub on_stop: Rc<dyn Fn()>,
-    pub on_transcript: Rc<dyn Fn()>,
-    pub on_settings: Rc<dyn Fn()>,
+    pub on_maximize: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
     pub on_position_changed: Rc<dyn Fn(OverlayPosition)>,
 }
@@ -135,10 +108,7 @@ pub struct OverlayWindow {
     window: ApplicationWindow,
     container: GtkBox,
     state_label: Label,
-    budget_bar: ProgressBar,
     toggle_btn: Button,
-    stop_btn: Button,
-    transcript_btn: Button,
 }
 
 impl OverlayWindow {
@@ -162,34 +132,73 @@ impl OverlayWindow {
         window.set_keyboard_mode(KeyboardMode::None);
         window.set_exclusive_zone(-1);
 
-        let container = GtkBox::new(orientation_for_edge(initial_position.edge), 6);
+        let container = GtkBox::new(Orientation::Vertical, 4);
         container.add_css_class("rushknow-overlay");
         container.add_css_class("state-idle");
         container.set_halign(Align::Center);
         container.set_valign(Align::Center);
 
+        let motion = EventControllerMotion::new();
+        {
+            let container_enter = container.clone();
+            motion.connect_enter(move |_, _, _| {
+                container_enter.add_css_class("is-hovered");
+            });
+        }
+        {
+            let container_leave = container.clone();
+            motion.connect_leave(move |_| {
+                container_leave.remove_css_class("is-hovered");
+            });
+        }
+        container.add_controller(motion);
+
+        // Top header stays horizontal regardless of edge orientation so the close
+        // button always sits in the top-right corner like a standard window.
+        let header_row = GtkBox::new(Orientation::Horizontal, 4);
+        header_row.add_css_class("rushknow-overlay-header");
+        header_row.set_hexpand(true);
+
+        let drag_area = GtkBox::new(Orientation::Horizontal, 0);
+        drag_area.set_hexpand(true);
+        drag_area.set_halign(Align::Fill);
+        drag_area.set_valign(Align::Center);
+        if let Some(cursor) = Cursor::from_name("grab", None) {
+            drag_area.set_cursor(Some(&cursor));
+        }
+
         let drag_handle = Label::new(Some("⋮⋮"));
         drag_handle.add_css_class("rushknow-drag-handle");
+        drag_handle.set_halign(Align::Start);
         drag_handle.set_tooltip_text(Some("Glisser pour déplacer sur un bord"));
-        if let Some(cursor) = Cursor::from_name("grab", None) {
-            drag_handle.set_cursor(Some(&cursor));
+        drag_area.append(&drag_handle);
+        header_row.append(&drag_area);
+
+        let quit_btn = Button::with_label("✕");
+        quit_btn.add_css_class("rushknow-btn-close-corner");
+        quit_btn.set_halign(Align::End);
+        quit_btn.set_valign(Align::Start);
+        quit_btn.set_tooltip_text(Some("Quitter Rushknow"));
+        {
+            let on_quit = Rc::clone(&callbacks.on_quit);
+            quit_btn.connect_clicked(move |_| (on_quit)());
         }
-        container.append(&drag_handle);
+        header_row.append(&quit_btn);
+        container.append(&header_row);
+
+        let content_box = GtkBox::new(orientation_for_edge(initial_position.edge), 6);
+        content_box.set_halign(Align::Center);
+        content_box.set_valign(Align::Center);
 
         let state_dot = GtkBox::new(Orientation::Horizontal, 0);
         state_dot.add_css_class("rushknow-state-dot");
         state_dot.set_halign(Align::Center);
         state_dot.set_valign(Align::Center);
-        container.append(&state_dot);
+        content_box.append(&state_dot);
 
         let state_label = Label::new(Some("Prêt"));
         state_label.add_css_class("rushknow-state-label");
-        container.append(&state_label);
-
-        let budget_bar = ProgressBar::new();
-        budget_bar.add_css_class("rushknow-budget");
-        configure_budget_bar(&budget_bar, initial_position.edge);
-        container.append(&budget_bar);
+        content_box.append(&state_label);
 
         let toggle_btn = Button::with_label("▶");
         toggle_btn.add_css_class("rushknow-btn");
@@ -199,51 +208,23 @@ impl OverlayWindow {
             let on_toggle = Rc::clone(&callbacks.on_toggle);
             toggle_btn.connect_clicked(move |_| (on_toggle)());
         }
-        container.append(&toggle_btn);
+        content_box.append(&toggle_btn);
 
-        let stop_btn = Button::with_label("■");
-        stop_btn.add_css_class("rushknow-btn");
-        stop_btn.add_css_class("rushknow-btn-stop");
-        stop_btn.set_tooltip_text(Some("Arrêter la session"));
-        stop_btn.set_sensitive(false);
+        let maximize_btn = Button::with_label("□");
+        maximize_btn.add_css_class("rushknow-btn");
+        maximize_btn.add_css_class("rushknow-btn-maximize");
+        maximize_btn.set_tooltip_text(Some("Maximiser (ouvrir le menu Rushknow)"));
         {
-            let on_stop = Rc::clone(&callbacks.on_stop);
-            stop_btn.connect_clicked(move |_| (on_stop)());
+            let on_maximize = Rc::clone(&callbacks.on_maximize);
+            maximize_btn.connect_clicked(move |_| (on_maximize)());
         }
-        container.append(&stop_btn);
+        content_box.append(&maximize_btn);
 
-        let transcript_btn = Button::with_label("📝");
-        transcript_btn.add_css_class("rushknow-btn");
-        transcript_btn.set_tooltip_text(Some("Voir le dernier transcript"));
-        {
-            let on_transcript = Rc::clone(&callbacks.on_transcript);
-            transcript_btn.connect_clicked(move |_| (on_transcript)());
-        }
-        container.append(&transcript_btn);
-
-        let settings_btn = Button::with_label("⚙");
-        settings_btn.add_css_class("rushknow-btn");
-        settings_btn.set_tooltip_text(Some("Réglages"));
-        {
-            let on_settings = Rc::clone(&callbacks.on_settings);
-            settings_btn.connect_clicked(move |_| (on_settings)());
-        }
-        container.append(&settings_btn);
-
-        let quit_btn = Button::with_label("✕");
-        quit_btn.add_css_class("rushknow-btn");
-        quit_btn.add_css_class("rushknow-btn-quit");
-        quit_btn.set_tooltip_text(Some("Quitter Rushknow"));
-        {
-            let on_quit = Rc::clone(&callbacks.on_quit);
-            quit_btn.connect_clicked(move |_| (on_quit)());
-        }
-        container.append(&quit_btn);
-
+        container.append(&content_box);
         window.set_child(Some(&container));
 
         let position = Rc::new(RefCell::new(clamp_position(initial_position)));
-        apply_layer_position(&window, &container, &budget_bar, *position.borrow());
+        apply_layer_position(&window, &content_box, *position.borrow());
 
         // Drag via a full-screen transparent preview window so the real layer-shell
         // surface stays stationary during the drag and Wayland delivers 1:1 pointer deltas.
@@ -253,7 +234,7 @@ impl OverlayWindow {
         {
             let app_weak = app.downgrade();
             let win_weak = window.downgrade();
-            let handle_clone = drag_handle.clone();
+            let drag_area_clone = drag_area.clone();
             let pos_ref = Rc::clone(&position);
             let drag_state = Rc::clone(&drag_state);
             drag.connect_drag_begin(move |_, start_x, start_y| {
@@ -266,7 +247,7 @@ impl OverlayWindow {
                 let (win_x, win_y) =
                     position_to_window_origin(current, screen_w, screen_h, win_w, win_h);
 
-                let (local_x, local_y) = handle_clone
+                let (local_x, local_y) = drag_area_clone
                     .compute_point(&win, &Point::new(start_x as f32, start_y as f32))
                     .map(|pt| (pt.x() as f64, pt.y() as f64))
                     .unwrap_or((start_x, start_y));
@@ -302,8 +283,7 @@ impl OverlayWindow {
 
         let finish_drag = {
             let win_weak = window.downgrade();
-            let container_clone = container.clone();
-            let bar_clone = budget_bar.clone();
+            let content_clone = content_box.clone();
             let pos_ref = Rc::clone(&position);
             let drag_state = Rc::clone(&drag_state);
             let on_pos = Rc::clone(&callbacks.on_position_changed);
@@ -319,7 +299,7 @@ impl OverlayWindow {
                     if commit {
                         let final_pos = state.pending_position;
                         *pos_ref.borrow_mut() = final_pos;
-                        apply_layer_position(&win, &container_clone, &bar_clone, final_pos);
+                        apply_layer_position(&win, &content_clone, final_pos);
                         (on_pos)(final_pos);
                     }
                 }
@@ -340,7 +320,7 @@ impl OverlayWindow {
             });
         }
 
-        drag_handle.add_controller(drag);
+        drag_area.add_controller(drag);
 
         window.present();
 
@@ -348,49 +328,15 @@ impl OverlayWindow {
             window,
             container,
             state_label,
-            budget_bar,
             toggle_btn,
-            stop_btn,
-            transcript_btn,
         }
     }
 
-    pub fn update_transcript_indicator(&self, state: TranscriptIndicatorState) {
-        self.transcript_btn
-            .remove_css_class("rushknow-btn-transcribing");
-        self.transcript_btn.remove_css_class("rushknow-btn-error");
-        if let Some(css_class) = state.css_class() {
-            self.transcript_btn.add_css_class(css_class);
-        }
-        self.transcript_btn.set_tooltip_text(Some(state.tooltip()));
-    }
-
-    pub fn update(&self, state: SessionState, budget_ratio: f64) {
-        for class in [
-            "state-idle",
-            "state-listening",
-            "state-speaking",
-            "state-nudging",
-            "state-paused",
-        ] {
-            self.container.remove_css_class(class);
-        }
-
-        let (css_class, label_text, toggle_icon, stop_enabled) = match state {
-            SessionState::Idle => ("state-idle", "Prêt", "▶", false),
-            SessionState::Listening => ("state-listening", "Écoute", "⏸", true),
-            SessionState::Speaking => ("state-speaking", "Parole", "⏸", true),
-            SessionState::Nudging => ("state-nudging", "Relance", "⏸", true),
-            SessionState::Paused => ("state-paused", "En pause", "▶", true),
-        };
-
-        self.container.add_css_class(css_class);
-        self.state_label.set_text(label_text);
-        self.toggle_btn.set_label(toggle_icon);
-        self.stop_btn.set_sensitive(stop_enabled);
-
-        let clamped = budget_ratio.clamp(0.0, 1.0);
-        self.budget_bar.set_fraction(clamped);
+    pub fn update(&self, state: SessionState) {
+        let meta = session_ui_state(state);
+        apply_session_state_class(&self.container, meta.css_class);
+        self.state_label.set_text(meta.label);
+        self.toggle_btn.set_label(meta.compact_toggle_icon);
     }
 
     pub fn present(&self) {
@@ -426,34 +372,13 @@ fn current_window_size(window: &ApplicationWindow, edge: OverlayEdge) -> (f64, f
     }
 }
 
-fn configure_budget_bar(bar: &ProgressBar, edge: OverlayEdge) {
-    match edge {
-        OverlayEdge::Left | OverlayEdge::Right => {
-            bar.set_orientation(Orientation::Vertical);
-            bar.set_inverted(true);
-            bar.set_size_request(8, 72);
-        }
-        OverlayEdge::Top | OverlayEdge::Bottom => {
-            bar.set_orientation(Orientation::Horizontal);
-            bar.set_inverted(false);
-            bar.set_size_request(72, 8);
-        }
-    }
-}
-
-fn apply_layer_position(
-    window: &ApplicationWindow,
-    container: &GtkBox,
-    budget_bar: &ProgressBar,
-    pos: OverlayPosition,
-) {
+fn apply_layer_position(window: &ApplicationWindow, content_box: &GtkBox, pos: OverlayPosition) {
     let clamped = clamp_position(pos);
     let (screen_w, screen_h) = monitor_size();
 
     let new_orientation = orientation_for_edge(clamped.edge);
-    let orientation_changed = container.orientation() != new_orientation;
-    container.set_orientation(new_orientation);
-    configure_budget_bar(budget_bar, clamped.edge);
+    let orientation_changed = content_box.orientation() != new_orientation;
+    content_box.set_orientation(new_orientation);
 
     if orientation_changed {
         window.set_default_size(-1, -1);
@@ -674,29 +599,5 @@ mod tests {
         );
         assert!((bx - (sw - HORIZONTAL_PILL_W) * 0.5).abs() < f64::EPSILON);
         assert!((by - (sh - HORIZONTAL_PILL_H - m)).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn transcript_indicator_state_maps_css_and_tooltips() {
-        assert_eq!(TranscriptIndicatorState::Disabled.css_class(), None);
-        assert_eq!(TranscriptIndicatorState::Idle.css_class(), None);
-        assert_eq!(
-            TranscriptIndicatorState::Transcribing.css_class(),
-            Some("rushknow-btn-transcribing")
-        );
-        assert_eq!(
-            TranscriptIndicatorState::Error.css_class(),
-            Some("rushknow-btn-error")
-        );
-        assert!(TranscriptIndicatorState::Disabled
-            .tooltip()
-            .contains("désactivé"));
-        assert!(TranscriptIndicatorState::Idle.tooltip().contains("Voir"));
-        assert!(TranscriptIndicatorState::Transcribing
-            .tooltip()
-            .contains("en cours"));
-        assert!(TranscriptIndicatorState::Error
-            .tooltip()
-            .contains("erreur"));
     }
 }

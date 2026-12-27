@@ -268,10 +268,15 @@ impl AppState {
 
     fn refresh_overlay(&self) {
         if let Some(overlay) = &self.overlay {
-            overlay.update(self.session.state(), self.session.fill_ratio());
-            overlay.update_transcript_indicator(
-                self.transcript.indicator_state(&self.config.transcription),
-            );
+            overlay.update(self.session.state());
+        }
+        if let Some(settings) = &self.settings_window {
+            if settings.is_visible() {
+                settings.update_session(self.session.state(), self.session.fill_ratio());
+                settings.update_transcript_indicator(
+                    self.transcript.indicator_state(&self.config.transcription),
+                );
+            }
         }
     }
 }
@@ -350,11 +355,11 @@ fn main() -> std::process::ExitCode {
 
         let initial_pos = state_for_activate.borrow().config.overlay_position;
 
-        let on_toggle = {
+        let on_toggle: Rc<dyn Fn()> = {
             let state = Rc::clone(&state_for_activate);
             Rc::new(move || state.borrow_mut().toggle())
         };
-        let on_stop = {
+        let on_stop: Rc<dyn Fn()> = {
             let state = Rc::clone(&state_for_activate);
             Rc::new(move || state.borrow_mut().stop())
         };
@@ -391,8 +396,10 @@ fn main() -> std::process::ExitCode {
                 state.borrow_mut().transcript_window = Some(win);
             })
         };
-        let on_settings = {
+        let on_maximize = {
             let state = Rc::clone(&state_for_activate);
+            let on_toggle = Rc::clone(&on_toggle);
+            let on_stop = Rc::clone(&on_stop);
             let on_open_transcript = Rc::clone(&on_transcript);
             let app_weak = app.downgrade();
             let on_quit = Rc::clone(&on_quit);
@@ -402,16 +409,31 @@ fn main() -> std::process::ExitCode {
                 };
                 if let Some(win) = &state.borrow().settings_window {
                     if win.is_visible() {
+                        let s = state.borrow();
+                        win.update_session(s.session.state(), s.session.fill_ratio());
+                        win.update_transcript_indicator(
+                            s.transcript.indicator_state(&s.config.transcription),
+                        );
                         win.present();
                         return;
                     }
                 }
-                let (preset, transcription, diagnostics) = {
+                let (
+                    preset,
+                    transcription,
+                    diagnostics,
+                    session_state,
+                    budget_ratio,
+                    transcript_indicator,
+                ) = {
                     let s = state.borrow();
                     (
                         s.session.preset(),
                         s.config.transcription.clone(),
                         s.diagnostics.clone(),
+                        s.session.state(),
+                        s.session.fill_ratio(),
+                        s.transcript.indicator_state(&s.config.transcription),
                     )
                 };
                 let state_for_preset = Rc::clone(&state);
@@ -423,6 +445,8 @@ fn main() -> std::process::ExitCode {
                     transcription,
                     diagnostics,
                     SettingsCallbacks {
+                        on_toggle: Rc::clone(&on_toggle),
+                        on_stop: Rc::clone(&on_stop),
                         on_preset_change: Rc::new(move |new_preset| {
                             state_for_preset.borrow_mut().set_preset(new_preset);
                         }),
@@ -440,6 +464,8 @@ fn main() -> std::process::ExitCode {
                         on_quit: on_quit_cb,
                     },
                 );
+                win.update_session(session_state, budget_ratio);
+                win.update_transcript_indicator(transcript_indicator);
                 state.borrow_mut().settings_window = Some(win);
             })
         };
@@ -449,9 +475,7 @@ fn main() -> std::process::ExitCode {
             initial_pos,
             OverlayCallbacks {
                 on_toggle,
-                on_stop,
-                on_transcript,
-                on_settings,
+                on_maximize,
                 on_quit,
                 on_position_changed,
             },
