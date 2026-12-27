@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::budget::PauseBudget;
 use crate::config::{BreakKind, FocusConfig, FocusMode};
+use crate::drift::{FocusDriftSnapshot, FocusDriftTracker};
 use crate::nudge::{NudgeEvent, NudgePolicy, NudgeTickOutcome, NudgeTone, DEFAULT_SEED};
 use crate::preset::{Preset, PresetConfig};
 use crate::vad::VadSignal;
@@ -25,6 +26,7 @@ pub enum SessionState {
 /// Why a Break Suggestion was staged or emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BreakSuggestionReason {
+    FocusDrift,
     HardCeiling,
     FixedInterval,
 }
@@ -90,6 +92,7 @@ pub struct Session {
     break_suggestion: BreakSuggestionState,
     break_suggestion_reason: Option<BreakSuggestionReason>,
     snooze_remaining: Duration,
+    drift: FocusDriftTracker,
 }
 
 impl Session {
@@ -103,6 +106,7 @@ impl Session {
 
     pub fn new_with_focus(preset: Preset, seed: u64, focus_config: FocusConfig) -> Self {
         let config = preset.config();
+        let min_block = focus_config.min_block_duration();
         Self {
             state: SessionState::Idle,
             preset,
@@ -124,6 +128,7 @@ impl Session {
             break_suggestion: BreakSuggestionState::None,
             break_suggestion_reason: None,
             snooze_remaining: Duration::ZERO,
+            drift: FocusDriftTracker::new(min_block),
         }
     }
 
@@ -200,6 +205,16 @@ impl Session {
 
     pub fn set_focus_config(&mut self, focus_config: FocusConfig) {
         self.focus_config = focus_config;
+        self.drift
+            .set_min_block_duration(self.focus_config.min_block_duration());
+    }
+
+    pub fn focus_drift(&self) -> FocusDriftSnapshot {
+        self.drift.snapshot(
+            self.focus_block_elapsed,
+            self.budget.reserve_ratio(),
+            self.focus_config.drift_sensitivity,
+        )
     }
 
     pub fn focus_block_elapsed(&self) -> Duration {
@@ -314,6 +329,7 @@ impl Session {
         }
         self.nudge_policy.reset();
         self.budget.reset_speech_streak();
+        self.drift.cancel_active_burst();
         self.clear_ephemeral_state();
         self.thinking_total = resolved;
         self.thinking_remaining = resolved;
@@ -388,6 +404,7 @@ impl Session {
                 if reset_block {
                     self.focus_block_elapsed = Duration::ZERO;
                     self.budget.reset_to_grace_period();
+                    self.drift.reset(self.focus_config.min_block_duration());
                 }
                 self.transition_to(SessionState::Listening)
                     .into_iter()
@@ -536,6 +553,14 @@ impl Session {
                 }
 
                 let now_in_burst = self.budget.record_speech(dt);
+                if self.focus_config.enabled {
+                    self.drift.record_speech(
+                        self.focus_block_elapsed,
+                        dt,
+                        now_in_burst,
+                        self.budget.speech_streak(),
+                    );
+                }
                 if !was_in_burst && now_in_burst {
                     if self.needs_recovery_floor {
                         self.budget.apply_recovery_floor();
@@ -561,7 +586,13 @@ impl Session {
                     }
                 }
                 SessionState::Speaking => {
+                    let was_in_burst = self.budget.is_in_speech_burst();
                     let depleted = self.budget.record_silence(dt);
+                    let burst_ended = was_in_burst && !self.budget.is_in_speech_burst();
+                    if self.focus_config.enabled {
+                        self.drift
+                            .record_silence(self.focus_block_elapsed, dt, burst_ended);
+                    }
                     if self.budget.speech_streak().is_zero() {
                         if let Some(ev) = self.transition_to(SessionState::Listening) {
                             events.push(ev);
@@ -575,7 +606,12 @@ impl Session {
                     }
                 }
                 SessionState::Listening => {
-                    if self.budget.record_silence(dt) {
+                    let depleted = self.budget.record_silence(dt);
+                    if self.focus_config.enabled {
+                        self.drift
+                            .record_silence(self.focus_block_elapsed, dt, false);
+                    }
+                    if depleted {
                         self.enter_nudging(NudgeTone::CheckIn, &mut events);
                     } else {
                         self.maybe_emit_break_suggestion(&mut events);
@@ -584,12 +620,20 @@ impl Session {
                 }
                 SessionState::Nudging => match self.nudge_policy.tick(dt) {
                     NudgeTickOutcome::Emit(nudge) => {
+                        if self.focus_config.enabled {
+                            self.drift.record_nudge(self.focus_block_elapsed);
+                            self.maybe_stage_break_suggestion();
+                        }
                         events.push(SessionEvent::Nudge(nudge));
+                        self.maybe_emit_break_suggestion(&mut events);
                     }
                     NudgeTickOutcome::AutoPause => {
                         self.budget.reset_speech_streak();
                         self.needs_recovery_floor = false;
                         self.pre_alert_emitted = false;
+                        if self.focus_config.enabled {
+                            self.drift.record_auto_pause(self.focus_block_elapsed);
+                        }
                         events.push(SessionEvent::AutoPaused);
                         if let Some(ev) = self.transition_to(SessionState::Paused) {
                             events.push(ev);
@@ -625,6 +669,7 @@ impl Session {
         self.break_remaining = Duration::ZERO;
         self.break_total = Duration::ZERO;
         self.awaiting_resume_elapsed = Duration::ZERO;
+        self.drift.reset(self.focus_config.min_block_duration());
         if let Some(ev) = self.transition_to(next_state) {
             events.push(ev);
         }
@@ -645,6 +690,7 @@ impl Session {
         self.break_suggestion = BreakSuggestionState::None;
         self.break_suggestion_reason = None;
         self.snooze_remaining = Duration::ZERO;
+        self.drift.reset(self.focus_config.min_block_duration());
     }
 
     fn clear_ephemeral_state(&mut self) {
@@ -670,8 +716,17 @@ impl Session {
                     .then_some(BreakSuggestionReason::FixedInterval)
             }
             FocusMode::Adaptive => {
-                (self.focus_block_elapsed >= self.focus_config.max_block_duration())
-                    .then_some(BreakSuggestionReason::HardCeiling)
+                if self.focus_block_elapsed >= self.focus_config.max_block_duration() {
+                    Some(BreakSuggestionReason::HardCeiling)
+                } else if self.drift.should_suggest_break(
+                    self.focus_block_elapsed,
+                    self.budget.reserve_ratio(),
+                    self.focus_config.drift_sensitivity,
+                ) {
+                    Some(BreakSuggestionReason::FocusDrift)
+                } else {
+                    None
+                }
             }
         };
         if let Some(reason) = reason {
@@ -713,6 +768,11 @@ impl Session {
         self.budget.reset_thinking_reserve();
         self.pre_alert_emitted = false;
         self.needs_recovery_floor = true;
+        if self.focus_config.enabled {
+            self.drift.cancel_active_burst();
+            self.drift.record_nudge(self.focus_block_elapsed);
+            self.maybe_stage_break_suggestion();
+        }
         if let Some(ev) = self.transition_to(SessionState::Nudging) {
             events.push(ev);
         }
@@ -729,6 +789,9 @@ impl Session {
         let lead = self.preset_config().pre_alert_lead;
         if !lead.is_zero() && self.budget.remaining() <= lead {
             self.pre_alert_emitted = true;
+            if self.focus_config.enabled {
+                self.drift.record_pre_alert(self.focus_block_elapsed);
+            }
             events.push(SessionEvent::PreAlert);
         }
     }
