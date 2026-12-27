@@ -1,0 +1,8 @@
+[package]
+name = "rushknow-core"
+version = "0.1.0"
+edition = "2021"
+description = "Portable domain core for Rushknow spoken revision focus companion"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

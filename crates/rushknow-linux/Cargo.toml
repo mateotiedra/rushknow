@@ -1,0 +1,21 @@
+[package]
+name = "rushknow-linux"
+version = "0.1.0"
+edition = "2021"
+description = "Interface native GTK4 layer-shell et audio local pour Rushknow sur Linux"
+
+[[bin]]
+name = "rushknow"
+path = "src/main.rs"
+
+[dependencies]
+rushknow-core = { path = "../rushknow-core" }
+gtk4 = "0.9"
+gtk4-layer-shell = "0.5"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+directories = "5.0"
+cpal = "0.15"
+rodio = { version = "0.20", default-features = false, features = ["vorbis", "wav"] }
+earshot = "1.2"

@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Generate French voice nudge clips for Rushknow.
+
+Requires:
+  - `uv` (or Python with `edge-tts` installed)
+  - `ffmpeg` (for converting MP3 output to compact Ogg Vorbis)
+
+Usage:
+  uv run --with edge-tts python3 scripts/generate_nudges.py
+  # or:
+  python3 scripts/generate_nudges.py --voice fr-FR-DeniseNeural
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_VOICE = "fr-FR-DeniseNeural"
+OUT_DIR = Path(__file__).resolve().parent.parent / "crates" / "rushknow-linux" / "assets" / "nudges"
+
+CLIPS: list[tuple[str, str, str]] = [
+    # (filename, text, rate)
+    ("gentle_01.ogg", "Est-ce que tu es toujours là ?", "-5%"),
+    ("gentle_02.ogg", "Prends ton temps, mais pense à reprendre à voix haute.", "-5%"),
+    ("insistent_01.ogg", "Tu es toujours concentré ? Reprends ton explication.", "+0%"),
+    ("insistent_02.ogg", "On continue sur tes slides ?", "+0%"),
+    ("insistent_03.ogg", "Reviens avec moi, explique la suite à voix haute.", "+0%"),
+    ("insistent_04.ogg", "C'est le moment de relancer. Dis ce que tu comprends.", "+0%"),
+]
+
+
+async def synthesize_clip(
+    voice: str,
+    filename: str,
+    text: str,
+    rate: str,
+    out_dir: Path,
+    ffmpeg_bin: str,
+) -> None:
+    import edge_tts
+
+    with tempfile.TemporaryDirectory(prefix="rushknow_tts_") as tmpdir:
+        mp3_path = Path(tmpdir) / f"{Path(filename).stem}.mp3"
+        ogg_path = out_dir / filename
+
+        communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+        await communicate.save(str(mp3_path))
+
+        # Encode to compact mono 24 kHz Ogg Vorbis suitable for rodio/lewton.
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(mp3_path),
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-c:a",
+            "libvorbis",
+            "-q:a",
+            "3",
+            str(ogg_path),
+        ]
+        subprocess.run(cmd, check=True)
+        size_kb = ogg_path.stat().st_size / 1024.0
+        print(f"generated {ogg_path.name} ({size_kb:.1f} KiB): {text}")
+
+
+async def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate Rushknow French nudge Ogg Vorbis clips.")
+    parser.add_argument("--voice", default=DEFAULT_VOICE, help=f"edge-tts French voice (default: {DEFAULT_VOICE})")
+    parser.add_argument("--out-dir", type=Path, default=OUT_DIR, help="Output directory for .ogg clips")
+    args = parser.parse_args()
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print("error: ffmpeg is required on PATH", file=sys.stderr)
+        return 1
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    for filename, text, rate in CLIPS:
+        await synthesize_clip(args.voice, filename, text, rate, args.out_dir, ffmpeg_bin)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))
