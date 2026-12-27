@@ -4,7 +4,7 @@ pub mod transcript;
 
 use gtk4::gdk::Display;
 use gtk4::prelude::WidgetExt;
-use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_USER};
+use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, STYLE_PROVIDER_PRIORITY_USER};
 use rushknow_core::session::SessionState;
 
 const SESSION_STATE_CLASSES: [&str; 5] = [
@@ -107,10 +107,29 @@ pub fn load_css() {
     let provider = CssProvider::new();
     provider.load_from_data(include_str!("style.css"));
 
+    // Keep overlay shell windows transparent even when user GTK4 themes paint all
+    // windows opaque, without overriding the user's theme colors for widgets.
+    let overlay_transparency_provider = CssProvider::new();
+    overlay_transparency_provider.load_from_data(
+        "window.rushknow-overlay-window,\n\
+         window.rushknow-overlay-window.background,\n\
+         window.rushknow-drag-canvas,\n\
+         window.rushknow-drag-canvas.background {\n\
+             background-color: transparent;\n\
+             background-image: none;\n\
+             box-shadow: none;\n\
+         }\n",
+    );
+
     if let Some(display) = Display::default() {
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
+            STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &overlay_transparency_provider,
             STYLE_PROVIDER_PRIORITY_USER + 1,
         );
     }
