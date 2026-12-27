@@ -1,5 +1,6 @@
 pub mod overlay;
 pub mod settings;
+pub mod transcript;
 
 use gtk4::gdk::Display;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION};
