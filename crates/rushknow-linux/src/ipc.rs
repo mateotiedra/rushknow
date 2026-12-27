@@ -12,6 +12,7 @@ pub enum IpcCommand {
     Pause,
     Stop,
     Status,
+    Quit,
 }
 
 impl IpcCommand {
@@ -21,6 +22,7 @@ impl IpcCommand {
             IpcCommand::Pause => "pause",
             IpcCommand::Stop => "stop",
             IpcCommand::Status => "status",
+            IpcCommand::Quit => "quit",
         }
     }
 
@@ -30,6 +32,7 @@ impl IpcCommand {
             "pause" => Some(Self::Pause),
             "stop" => Some(Self::Stop),
             "status" => Some(Self::Status),
+            "quit" => Some(Self::Quit),
             _ => None,
         }
     }
@@ -124,6 +127,7 @@ fn handle_client(mut stream: UnixStream, tx: &Sender<IpcRequest>) {
     match reply_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(msg) => {
             let _ = writeln!(stream, "{msg}");
+            let _ = stream.flush();
         }
         Err(_) => {
             let _ = writeln!(stream, "erreur: délai dépassé");
@@ -168,7 +172,21 @@ mod tests {
         assert_eq!(IpcCommand::parse("pause"), Some(IpcCommand::Pause));
         assert_eq!(IpcCommand::parse("stop "), Some(IpcCommand::Stop));
         assert_eq!(IpcCommand::parse("status"), Some(IpcCommand::Status));
+        assert_eq!(IpcCommand::parse("quit"), Some(IpcCommand::Quit));
+        assert_eq!(IpcCommand::Quit.as_str(), "quit");
         assert_eq!(IpcCommand::parse("unknown"), None);
+    }
+
+    #[test]
+    fn ipc_server_drop_removes_socket_file() {
+        let path = std::env::temp_dir().join(format!(
+            "rushknow-ipc-drop-test-{}.sock",
+            std::process::id()
+        ));
+        let server = IpcServer::start_at(path.clone()).expect("server should start");
+        assert!(path.exists());
+        drop(server);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -159,6 +159,20 @@ window.rushknow-drag-canvas {
     background: rgba(247, 118, 142, 0.3);
 }
 
+.rushknow-btn-quit {
+    color: rgba(230, 233, 242, 0.72);
+}
+
+.rushknow-btn-quit:hover {
+    background: rgba(247, 118, 142, 0.28);
+    border-color: rgba(247, 118, 142, 0.55);
+    color: #ffffff;
+}
+
+.rushknow-btn-quit:active {
+    background: rgba(247, 118, 142, 0.42);
+}
+
 /* Settings window */
 window.rushknow-settings-window {
     background-color: #161820;

@@ -46,6 +46,8 @@ enum CliCommand {
     Stop,
     /// Affiche l'état actuel de la session
     Status,
+    /// Ferme complètement le programme
+    Quit,
 }
 
 impl From<CliCommand> for IpcCommand {
@@ -55,6 +57,7 @@ impl From<CliCommand> for IpcCommand {
             CliCommand::Pause => IpcCommand::Pause,
             CliCommand::Stop => IpcCommand::Stop,
             CliCommand::Status => IpcCommand::Status,
+            CliCommand::Quit => IpcCommand::Quit,
         }
     }
 }
@@ -64,10 +67,11 @@ struct AppState {
     session: Session,
     vad: VadEngine,
     player: NudgePlayer,
-    _capture: Option<MicCapture>,
+    capture: Option<MicCapture>,
     diagnostics: AudioDiagnostics,
     overlay: Option<OverlayWindow>,
     settings_window: Option<SettingsWindow>,
+    quitting: bool,
     last_tick: Instant,
 }
 
@@ -102,10 +106,11 @@ impl AppState {
             session,
             vad,
             player,
-            _capture: capture,
+            capture,
             diagnostics,
             overlay: None,
             settings_window: None,
+            quitting: false,
             last_tick: Instant::now(),
         }
     }
@@ -133,6 +138,18 @@ impl AppState {
     fn stop(&mut self) {
         self.session.stop();
         self.refresh_overlay();
+    }
+
+    fn shutdown(&mut self) {
+        self.quitting = true;
+        self.session.stop();
+        self.capture.take();
+        if let Some(settings) = self.settings_window.take() {
+            settings.close();
+        }
+        if let Some(overlay) = self.overlay.take() {
+            overlay.close();
+        }
     }
 
     fn set_preset(&mut self, preset: Preset) {
@@ -213,22 +230,34 @@ fn build_diagnostics(aec: &AecStatus, mic_name: String) -> AudioDiagnostics {
     }
 }
 
-fn main() {
+fn request_quit(
+    app_weak: &glib::WeakRef<Application>,
+    state: &Rc<RefCell<AppState>>,
+    ipc_server: &Rc<RefCell<Option<IpcServer>>>,
+) {
+    state.borrow_mut().shutdown();
+    ipc_server.borrow_mut().take();
+    if let Some(app) = app_weak.upgrade() {
+        app.quit();
+    }
+}
+
+fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
 
     if let Some(cmd) = cli.command {
-        match send_command(cmd.into()) {
+        return match send_command(cmd.into()) {
             Ok(response) => {
                 if !response.is_empty() {
                     println!("{response}");
                 }
+                std::process::ExitCode::SUCCESS
             }
             Err(err) => {
                 eprintln!("rushknow: impossible de joindre l'instance en cours ({err})");
-                std::process::exit(1);
+                std::process::ExitCode::FAILURE
             }
-        }
-        return;
+        };
     }
 
     let ipc_server = match IpcServer::start() {
@@ -244,6 +273,15 @@ fn main() {
 
     let mute_flag = Arc::new(AtomicBool::new(false));
     let state = Rc::new(RefCell::new(AppState::new(mute_flag)));
+
+    {
+        let state_for_shutdown = Rc::clone(&state);
+        let ipc_for_shutdown = Rc::clone(&ipc_server);
+        app.connect_shutdown(move |_| {
+            state_for_shutdown.borrow_mut().shutdown();
+            ipc_for_shutdown.borrow_mut().take();
+        });
+    }
 
     let ipc_for_activate = Rc::clone(&ipc_server);
     let state_for_activate = Rc::clone(&state);
@@ -269,9 +307,16 @@ fn main() {
             let state = Rc::clone(&state_for_activate);
             Rc::new(move |pos: OverlayPosition| state.borrow_mut().set_overlay_position(pos))
         };
+        let on_quit: Rc<dyn Fn()> = {
+            let app_weak = app.downgrade();
+            let state = Rc::clone(&state_for_activate);
+            let ipc = Rc::clone(&ipc_for_activate);
+            Rc::new(move || request_quit(&app_weak, &state, &ipc))
+        };
         let on_settings = {
             let state = Rc::clone(&state_for_activate);
             let app_weak = app.downgrade();
+            let on_quit = Rc::clone(&on_quit);
             Rc::new(move || {
                 let Some(app) = app_weak.upgrade() else {
                     return;
@@ -287,9 +332,16 @@ fn main() {
                     (s.session.preset(), s.diagnostics.clone())
                 };
                 let state_for_preset = Rc::clone(&state);
-                let win = SettingsWindow::show(&app, preset, diagnostics, move |new_preset| {
-                    state_for_preset.borrow_mut().set_preset(new_preset);
-                });
+                let on_quit_cb = Rc::clone(&on_quit);
+                let win = SettingsWindow::show(
+                    &app,
+                    preset,
+                    diagnostics,
+                    move |new_preset| {
+                        state_for_preset.borrow_mut().set_preset(new_preset);
+                    },
+                    move || (on_quit_cb)(),
+                );
                 state.borrow_mut().settings_window = Some(win);
             })
         };
@@ -301,6 +353,7 @@ fn main() {
                 on_toggle,
                 on_stop,
                 on_settings,
+                on_quit,
                 on_position_changed,
             },
         );
@@ -311,9 +364,14 @@ fn main() {
             s.refresh_overlay();
         }
 
+        let app_weak_for_tick = app.downgrade();
         let state_for_tick = Rc::clone(&state_for_activate);
         let ipc_for_tick = Rc::clone(&ipc_for_activate);
         glib::timeout_add_local(TICK_INTERVAL, move || {
+            if state_for_tick.borrow().quitting {
+                return glib::ControlFlow::Break;
+            }
+
             loop {
                 let req = ipc_for_tick
                     .borrow()
@@ -322,6 +380,17 @@ fn main() {
                 let Some(req) = req else {
                     break;
                 };
+                if req.command == IpcCommand::Quit {
+                    state_for_tick.borrow_mut().quitting = true;
+                    let _ = req.reply.send("quit".to_string());
+                    let app_weak = app_weak_for_tick.clone();
+                    let state = Rc::clone(&state_for_tick);
+                    let ipc = Rc::clone(&ipc_for_tick);
+                    glib::timeout_add_local_once(Duration::from_millis(40), move || {
+                        request_quit(&app_weak, &state, &ipc);
+                    });
+                    return glib::ControlFlow::Break;
+                }
                 let reply = {
                     let mut s = state_for_tick.borrow_mut();
                     match req.command {
@@ -338,6 +407,7 @@ fn main() {
                             s.status_text()
                         }
                         IpcCommand::Status => s.status_text(),
+                        IpcCommand::Quit => unreachable!(),
                     }
                 };
                 let _ = req.reply.send(reply);
@@ -350,5 +420,19 @@ fn main() {
 
     // Ensure CLI args already parsed by clap don't trip GTK's argument parser.
     let exit_code = app.run_with_args::<&str>(&[]);
-    std::process::exit(exit_code.value());
+    state.borrow_mut().shutdown();
+    ipc_server.borrow_mut().take();
+    std::process::ExitCode::from(exit_code.value() as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_quit_subcommand() {
+        let cli = Cli::try_parse_from(["rushknow", "quit"]).expect("quit should parse");
+        assert!(matches!(cli.command, Some(CliCommand::Quit)));
+        assert_eq!(IpcCommand::from(cli.command.unwrap()), IpcCommand::Quit);
+    }
 }

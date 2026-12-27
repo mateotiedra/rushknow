@@ -20,8 +20,8 @@ const FALLBACK_SCREEN_H: f64 = 1080.0;
 // Approximate rendered pill dimensions used for edge alignment and preview sizing
 // before a widget has been allocated in a given orientation.
 const VERTICAL_PILL_W: f64 = 68.0;
-const VERTICAL_PILL_H: f64 = 280.0;
-const HORIZONTAL_PILL_W: f64 = 320.0;
+const VERTICAL_PILL_H: f64 = 312.0;
+const HORIZONTAL_PILL_W: f64 = 352.0;
 const HORIZONTAL_PILL_H: f64 = 52.0;
 
 #[derive(Clone)]
@@ -29,6 +29,7 @@ pub struct OverlayCallbacks {
     pub on_toggle: Rc<dyn Fn()>,
     pub on_stop: Rc<dyn Fn()>,
     pub on_settings: Rc<dyn Fn()>,
+    pub on_quit: Rc<dyn Fn()>,
     pub on_position_changed: Rc<dyn Fn(OverlayPosition)>,
 }
 
@@ -196,6 +197,16 @@ impl OverlayWindow {
         }
         container.append(&settings_btn);
 
+        let quit_btn = Button::with_label("✕");
+        quit_btn.add_css_class("rushknow-btn");
+        quit_btn.add_css_class("rushknow-btn-quit");
+        quit_btn.set_tooltip_text(Some("Quitter Rushknow"));
+        {
+            let on_quit = Rc::clone(&callbacks.on_quit);
+            quit_btn.connect_clicked(move |_| (on_quit)());
+        }
+        container.append(&quit_btn);
+
         window.set_child(Some(&container));
 
         let position = Rc::new(RefCell::new(clamp_position(initial_position)));
@@ -343,6 +354,10 @@ impl OverlayWindow {
 
     pub fn present(&self) {
         self.window.present();
+    }
+
+    pub fn close(&self) {
+        self.window.close();
     }
 }
 

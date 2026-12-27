@@ -31,14 +31,16 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
-    pub fn show<F>(
+    pub fn show<F, Q>(
         app: &Application,
         current_preset: Preset,
         diagnostics: AudioDiagnostics,
         on_preset_change: F,
+        on_quit: Q,
     ) -> Self
     where
         F: Fn(Preset) + 'static,
+        Q: Fn() + 'static,
     {
         let window = Window::builder()
             .application(app)
@@ -155,9 +157,21 @@ impl SettingsWindow {
 
         root.append(&audio_card);
 
-        // Close button
-        let close_row = GtkBox::new(Orientation::Horizontal, 0);
-        close_row.set_halign(Align::End);
+        // Action row (Quit / Close)
+        let action_row = GtkBox::new(Orientation::Horizontal, 8);
+        action_row.set_hexpand(true);
+
+        let quit_btn = Button::with_label("Quitter Rushknow");
+        quit_btn.add_css_class("rushknow-btn");
+        quit_btn.add_css_class("rushknow-btn-stop");
+        quit_btn.set_tooltip_text(Some("Fermer complètement l'application"));
+        quit_btn.connect_clicked(move |_| on_quit());
+        action_row.append(&quit_btn);
+
+        let spacer = GtkBox::new(Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        action_row.append(&spacer);
+
         let close_btn = Button::with_label("Fermer");
         close_btn.add_css_class("rushknow-btn");
         let win_weak = window.downgrade();
@@ -166,8 +180,8 @@ impl SettingsWindow {
                 win.close();
             }
         });
-        close_row.append(&close_btn);
-        root.append(&close_row);
+        action_row.append(&close_btn);
+        root.append(&action_row);
 
         window.set_child(Some(&root));
         window.present();
@@ -181,6 +195,10 @@ impl SettingsWindow {
 
     pub fn present(&self) {
         self.window.present();
+    }
+
+    pub fn close(&self) {
+        self.window.close();
     }
 }
 
