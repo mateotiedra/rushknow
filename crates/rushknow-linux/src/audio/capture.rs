@@ -51,8 +51,9 @@ context.modules = [
             library.name = aec/libspa-aec-webrtc
             monitor.mode = true
             capture.props = {
-                node.name    = "rushknow-aec-capture"
-                node.passive = true
+                node.name            = "rushknow-aec-capture"
+                node.passive         = true
+                stream.restore-props = false
             }
             source.props = {
                 node.name        = "rushknow-aec-source"
@@ -60,8 +61,9 @@ context.modules = [
                 media.class      = Audio/Source
             }
             playback.props = {
-                node.name    = "rushknow-aec-monitor"
-                node.passive = true
+                node.name            = "rushknow-aec-monitor"
+                node.passive         = true
+                stream.restore-props = false
             }
         }
     }
@@ -178,14 +180,25 @@ fn command_exists(program: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns true if a device/source name looks like a PipeWire/Pulse echo-cancelled mic.
+/// Returns true if a device/source name looks like a PipeWire/Pulse echo-cancelled mic,
+/// excluding monitor and helper sink/capture/playback nodes.
 pub fn is_aec_source_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    !lower.ends_with(".monitor")
-        && (lower.contains("echo-cancel")
-            || lower.contains("echo_cancel")
-            || lower.contains("echocancel")
-            || lower.contains("aec"))
+    if lower.ends_with(".monitor") {
+        return false;
+    }
+
+    let is_helper_node = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "sink" | "capture" | "playback" | "monitor"));
+    if is_helper_node {
+        return false;
+    }
+
+    lower.contains("echo-cancel")
+        || lower.contains("echo_cancel")
+        || lower.contains("echocancel")
+        || lower.contains("aec")
 }
 
 /// Inspects PipeWire/PulseAudio sources to report whether native AEC is active.
@@ -237,15 +250,21 @@ fn find_aec_source_via_pactl() -> Option<String> {
 }
 
 fn parse_pactl_sources_for_aec(stdout: &str) -> Option<String> {
+    let mut first_match = None;
     for line in stdout.lines() {
         // Format: <index>\t<name>\t<driver>\t<spec>\t<state>
         if let Some(name) = line.split_whitespace().nth(1) {
             if is_aec_source_name(name) {
-                return Some(name.to_string());
+                if name == AEC_SOURCE_NODE_NAME {
+                    return Some(name.to_string());
+                }
+                if first_match.is_none() {
+                    first_match = Some(name.to_string());
+                }
             }
         }
     }
-    None
+    first_match
 }
 
 fn find_aec_source_via_pw_cli() -> Option<String> {
@@ -254,16 +273,56 @@ fn find_aec_source_via_pw_cli() -> Option<String> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("node.name = ") {
-            let name = rest.trim_matches('"');
-            if is_aec_source_name(name) {
-                return Some(name.to_string());
+    parse_pw_cli_nodes_for_aec(&stdout)
+}
+
+fn parse_pw_cli_nodes_for_aec(stdout: &str) -> Option<String> {
+    let mut first_match = None;
+    let mut current_name: Option<&str> = None;
+    let mut current_class: Option<&str> = None;
+
+    let flush = |name: &mut Option<&str>,
+                 class: &mut Option<&str>,
+                 first: &mut Option<String>|
+     -> Option<String> {
+        let candidate = name.take();
+        let media_class = class.take();
+        if media_class == Some("Audio/Source") {
+            if let Some(node_name) = candidate {
+                if is_aec_source_name(node_name) {
+                    if node_name == AEC_SOURCE_NODE_NAME {
+                        return Some(node_name.to_string());
+                    }
+                    if first.is_none() {
+                        *first = Some(node_name.to_string());
+                    }
+                }
             }
         }
+        None
+    };
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("id ") {
+            if let Some(preferred) = flush(&mut current_name, &mut current_class, &mut first_match)
+            {
+                return Some(preferred);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("node.name = ") {
+            current_name = Some(rest.trim_matches('"'));
+        } else if let Some(rest) = trimmed.strip_prefix("media.class = ") {
+            current_class = Some(rest.trim_matches('"'));
+        }
     }
-    None
+
+    if let Some(preferred) = flush(&mut current_name, &mut current_class, &mut first_match) {
+        return Some(preferred);
+    }
+
+    first_match
 }
 
 /// Simple streaming linear resampler from arbitrary mic rate to 16 kHz mono.
@@ -449,6 +508,12 @@ fn start_pw_record(
         .arg("--channels=1")
         .arg("--format=f32")
         .arg("--latency=20ms")
+        .arg("--media-role=Communication")
+        .arg("-P")
+        .arg(
+            "{ application.name = \"rushknow\" node.name = \"rushknow-capture\" \
+media.name = \"Rushknow Mic\" stream.restore-props = false }",
+        )
         .arg("-")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -608,10 +673,39 @@ mod tests {
         assert!(is_aec_source_name("rushknow-aec-source"));
         assert!(is_aec_source_name("alsa_input.pipewire_echo_cancel"));
         assert!(is_aec_source_name("Rushknow_AEC_Mic"));
+        assert!(!is_aec_source_name("echo-cancel-sink"));
+        assert!(!is_aec_source_name("rushknow-aec-capture"));
+        assert!(!is_aec_source_name("rushknow-aec-monitor"));
         assert!(!is_aec_source_name("echo-cancel-sink.monitor"));
         assert!(!is_aec_source_name(
             "alsa_input.pci-0000_00_1f.3.HiFi__Mic1__source"
         ));
+    }
+
+    #[test]
+    fn parses_pw_cli_nodes_only_audio_source() {
+        let sample = "\
+\tid 73, type PipeWire:Interface:Node/3
+ \t\tnode.name = \"echo-cancel-sink\"
+ \t\tmedia.class = \"Stream/Input/Audio\"
+\tid 96, type PipeWire:Interface:Node/3
+ \t\tnode.name = \"rushknow-aec-capture\"
+ \t\tmedia.class = \"Stream/Input/Audio\"
+\tid 122, type PipeWire:Interface:Node/3
+ \t\tnode.name = \"rushknow-aec-source\"
+ \t\tmedia.class = \"Audio/Source\"
+";
+        assert_eq!(
+            parse_pw_cli_nodes_for_aec(sample).as_deref(),
+            Some("rushknow-aec-source")
+        );
+
+        let only_helpers = "\
+\tid 73, type PipeWire:Interface:Node/3
+ \t\tnode.name = \"echo-cancel-sink\"
+ \t\tmedia.class = \"Stream/Input/Audio\"
+";
+        assert_eq!(parse_pw_cli_nodes_for_aec(only_helpers), None);
     }
 
     #[test]
