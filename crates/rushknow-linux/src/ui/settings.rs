@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
@@ -8,17 +8,21 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, Box as GtkBox, Button, Entry, Label, Orientation, PasswordEntry,
-    PolicyType, ProgressBar, ScrolledWindow, Switch, TextView, ToggleButton, Window, WrapMode,
+    PolicyType, ProgressBar, ScrolledWindow, SpinButton, Switch, TextView, ToggleButton, Window,
+    WrapMode,
 };
 use rushknow_core::config::{
-    TranscriptionConfig, DEFAULT_TRANSCRIPTION_API_URL, DEFAULT_TRANSCRIPTION_MODEL,
+    DriftSensitivity, FocusConfig, FocusMode, TranscriptionConfig, DEFAULT_TRANSCRIPTION_API_URL,
+    DEFAULT_TRANSCRIPTION_MODEL,
 };
 use rushknow_core::preset::Preset;
 use rushknow_core::session::SessionState;
 
 use super::{
-    apply_momentum_class, apply_pre_alert_class, apply_session_state_class, momentum_css_class,
-    session_ui_state, SessionUiSnapshot, TranscriptIndicatorState,
+    apply_momentum_class, apply_pre_alert_class, apply_session_state_class,
+    drift_sensitivity_description, drift_sensitivity_label, focus_mode_description,
+    focus_mode_label, momentum_css_class, session_ui_state,
+    FocusSettingsVisibility, SessionUiSnapshot, TranscriptIndicatorState,
 };
 use crate::transcript::client::check_server_connection;
 use crate::transcript::default_transcripts_dir;
@@ -48,6 +52,7 @@ pub struct SettingsCallbacks {
     pub on_think: Rc<dyn Fn()>,
     pub on_stop: Rc<dyn Fn()>,
     pub on_preset_change: Rc<dyn Fn(Preset)>,
+    pub on_focus_change: Rc<dyn Fn(FocusConfig)>,
     pub on_transcription_change: Rc<dyn Fn(TranscriptionConfig)>,
     pub on_open_transcript: Rc<dyn Fn()>,
     pub on_open_transcripts_dir: Rc<dyn Fn(TranscriptionConfig)>,
@@ -68,6 +73,7 @@ impl SettingsWindow {
     pub fn show(
         app: &Application,
         current_preset: Preset,
+        current_focus: FocusConfig,
         current_transcription: TranscriptionConfig,
         diagnostics: AudioDiagnostics,
         callbacks: SettingsCallbacks,
@@ -217,6 +223,9 @@ impl SettingsWindow {
         preset_card.append(&btn_row);
         preset_card.append(&desc_label);
         root.append(&preset_card);
+
+        // Adaptive Focus Blocks and Rest Breaks section
+        root.append(&build_focus_section(&current_focus, &callbacks));
 
         // Transcription section
         root.append(&build_transcription_section(
@@ -373,6 +382,342 @@ impl SettingsWindow {
     pub fn close(&self) {
         self.window.close();
     }
+}
+
+fn build_focus_section(current_focus: &FocusConfig, callbacks: &SettingsCallbacks) -> GtkBox {
+    let section = GtkBox::new(Orientation::Vertical, 14);
+
+    let header = Label::new(Some("BLOCS DE FOCUS & PAUSES"));
+    header.set_halign(Align::Start);
+    header.add_css_class("rushknow-section-label");
+    section.append(&header);
+
+    let card = GtkBox::new(Orientation::Vertical, 10);
+    card.add_css_class("rushknow-card");
+
+    let enable_row = GtkBox::new(Orientation::Horizontal, 8);
+    let enable_label = Label::new(Some("Activer les blocs de focus adaptatifs"));
+    enable_label.set_halign(Align::Start);
+    enable_label.set_hexpand(true);
+    let enable_switch = Switch::new();
+    enable_switch.set_active(current_focus.enabled);
+    enable_switch.set_valign(Align::Center);
+    enable_row.append(&enable_label);
+    enable_row.append(&enable_switch);
+    card.append(&enable_row);
+
+    let shared_box = GtkBox::new(Orientation::Vertical, 8);
+
+    // Mode selector (Adaptive vs Fixed)
+    shared_box.append(&field_label("Mode de rythme"));
+    let mode_row = GtkBox::new(Orientation::Horizontal, 8);
+    mode_row.set_homogeneous(true);
+    let btn_adaptive = ToggleButton::with_label(focus_mode_label(FocusMode::Adaptive));
+    btn_adaptive.add_css_class("rushknow-preset-btn");
+    let btn_fixed = ToggleButton::with_label(focus_mode_label(FocusMode::Fixed));
+    btn_fixed.add_css_class("rushknow-preset-btn");
+    btn_fixed.set_group(Some(&btn_adaptive));
+    mode_row.append(&btn_adaptive);
+    mode_row.append(&btn_fixed);
+    shared_box.append(&mode_row);
+
+    let mode_desc = Label::new(Some(focus_mode_description(current_focus.mode)));
+    mode_desc.set_halign(Align::Start);
+    mode_desc.set_wrap(true);
+    mode_desc.add_css_class("rushknow-hint");
+    shared_box.append(&mode_desc);
+
+    match current_focus.mode {
+        FocusMode::Adaptive => btn_adaptive.set_active(true),
+        FocusMode::Fixed => btn_fixed.set_active(true),
+    }
+
+    // Work duration bounds
+    shared_box.append(&field_label("Durée des blocs de travail (minutes)"));
+    let min_block_spin = int_spin(current_focus.min_block_mins, 1, 180);
+    let target_block_spin = int_spin(current_focus.target_block_mins, 1, 180);
+    let max_block_spin = int_spin(current_focus.max_block_mins, 1, 240);
+    shared_box.append(&spin_row("Minimum", &min_block_spin));
+    shared_box.append(&spin_row("Cible", &target_block_spin));
+    shared_box.append(&spin_row("Plafond", &max_block_spin));
+
+    // Adaptive-only controls (Drift sensitivity + proportional short break)
+    let adaptive_box = GtkBox::new(Orientation::Vertical, 8);
+    adaptive_box.append(&field_label("Sensibilité de dérive de concentration"));
+    let sens_row = GtkBox::new(Orientation::Horizontal, 8);
+    sens_row.set_homogeneous(true);
+    let btn_gentle = ToggleButton::with_label(drift_sensitivity_label(DriftSensitivity::Gentle));
+    btn_gentle.add_css_class("rushknow-preset-btn");
+    let btn_sens_normal =
+        ToggleButton::with_label(drift_sensitivity_label(DriftSensitivity::Normal));
+    btn_sens_normal.add_css_class("rushknow-preset-btn");
+    let btn_sensitive =
+        ToggleButton::with_label(drift_sensitivity_label(DriftSensitivity::Sensitive));
+    btn_sensitive.add_css_class("rushknow-preset-btn");
+    btn_sens_normal.set_group(Some(&btn_gentle));
+    btn_sensitive.set_group(Some(&btn_gentle));
+    sens_row.append(&btn_gentle);
+    sens_row.append(&btn_sens_normal);
+    sens_row.append(&btn_sensitive);
+    adaptive_box.append(&sens_row);
+
+    let sens_desc = Label::new(Some(drift_sensitivity_description(
+        current_focus.drift_sensitivity,
+    )));
+    sens_desc.set_halign(Align::Start);
+    sens_desc.set_wrap(true);
+    sens_desc.add_css_class("rushknow-hint");
+    adaptive_box.append(&sens_desc);
+
+    match current_focus.drift_sensitivity {
+        DriftSensitivity::Gentle => btn_gentle.set_active(true),
+        DriftSensitivity::Normal => btn_sens_normal.set_active(true),
+        DriftSensitivity::Sensitive => btn_sensitive.set_active(true),
+    }
+
+    adaptive_box.append(&field_label("Pause courte adaptative"));
+    let ratio_pct = (current_focus.short_break_ratio * 100.0).round().clamp(5.0, 100.0) as u32;
+    let short_ratio_spin = int_spin_step(ratio_pct, 5, 100, 5);
+    let short_min_spin = int_spin(current_focus.short_break_min_mins, 1, 60);
+    let short_max_spin = int_spin(current_focus.short_break_max_mins, 1, 60);
+    adaptive_box.append(&spin_row("Ratio (%)", &short_ratio_spin));
+    adaptive_box.append(&spin_row("Minimum (min)", &short_min_spin));
+    adaptive_box.append(&spin_row("Maximum (min)", &short_max_spin));
+    shared_box.append(&adaptive_box);
+
+    // Fixed-only controls
+    let fixed_box = GtkBox::new(Orientation::Vertical, 8);
+    fixed_box.append(&field_label("Pause courte fixe"));
+    let fixed_short_spin = int_spin(current_focus.fixed_short_break_mins, 1, 60);
+    fixed_box.append(&spin_row("Durée (min)", &fixed_short_spin));
+    shared_box.append(&fixed_box);
+
+    // Long break & timers
+    shared_box.append(&field_label("Pause longue et délais"));
+    let long_break_spin = int_spin(current_focus.long_break_mins, 1, 120);
+    let blocks_before_long_spin = int_spin(current_focus.blocks_before_long_break, 0, 20);
+    let snooze_spin = int_spin(current_focus.snooze_mins, 1, 60);
+    let idle_timeout_spin = int_spin(current_focus.post_break_idle_mins, 1, 60);
+    shared_box.append(&spin_row("Pause longue (min)", &long_break_spin));
+    shared_box.append(&spin_row(
+        "Blocs avant pause longue",
+        &blocks_before_long_spin,
+    ));
+    shared_box.append(&spin_row("Report / snooze (min)", &snooze_spin));
+    shared_box.append(&spin_row("Veille après pause (min)", &idle_timeout_spin));
+
+    card.append(&shared_box);
+
+    let status_label = Label::new(Some(""));
+    status_label.set_halign(Align::Start);
+    status_label.set_wrap(true);
+    status_label.add_css_class("rushknow-hint");
+    status_label.set_visible(false);
+    card.append(&status_label);
+
+    let initial_vis = FocusSettingsVisibility::from_config(current_focus);
+    shared_box.set_visible(initial_vis.shared_controls_visible);
+    adaptive_box.set_visible(initial_vis.adaptive_controls_visible);
+    fixed_box.set_visible(initial_vis.fixed_controls_visible);
+
+    let updating = Rc::new(Cell::new(false));
+    let state_cfg = Rc::new(RefCell::new(current_focus.clone().normalized()));
+
+    let emit_change: Rc<dyn Fn(bool)> = {
+        let state_cfg = Rc::clone(&state_cfg);
+        let updating = Rc::clone(&updating);
+        let on_change = Rc::clone(&callbacks.on_focus_change);
+        let shared_box = shared_box.clone();
+        let adaptive_box = adaptive_box.clone();
+        let fixed_box = fixed_box.clone();
+        let mode_desc = mode_desc.clone();
+        let sens_desc = sens_desc.clone();
+        let min_block_spin = min_block_spin.clone();
+        let target_block_spin = target_block_spin.clone();
+        let max_block_spin = max_block_spin.clone();
+        let short_ratio_spin = short_ratio_spin.clone();
+        let short_min_spin = short_min_spin.clone();
+        let short_max_spin = short_max_spin.clone();
+        let status_label = status_label.clone();
+        Rc::new(move |sync_spins: bool| {
+            if updating.get() {
+                return;
+            }
+            updating.set(true);
+            let normalized = state_cfg.borrow().clone().normalized();
+            *state_cfg.borrow_mut() = normalized.clone();
+
+            if sync_spins {
+                if min_block_spin.value_as_int() as u32 != normalized.min_block_mins {
+                    min_block_spin.set_value(f64::from(normalized.min_block_mins));
+                }
+                if target_block_spin.value_as_int() as u32 != normalized.target_block_mins {
+                    target_block_spin.set_value(f64::from(normalized.target_block_mins));
+                }
+                if max_block_spin.value_as_int() as u32 != normalized.max_block_mins {
+                    max_block_spin.set_value(f64::from(normalized.max_block_mins));
+                }
+                let expected_pct = (normalized.short_break_ratio * 100.0).round();
+                if (short_ratio_spin.value() - expected_pct).abs() >= 0.5 {
+                    short_ratio_spin.set_value(expected_pct);
+                }
+                if short_min_spin.value_as_int() as u32 != normalized.short_break_min_mins {
+                    short_min_spin.set_value(f64::from(normalized.short_break_min_mins));
+                }
+                if short_max_spin.value_as_int() as u32 != normalized.short_break_max_mins {
+                    short_max_spin.set_value(f64::from(normalized.short_break_max_mins));
+                }
+            }
+
+            let vis = FocusSettingsVisibility::from_config(&normalized);
+            shared_box.set_visible(vis.shared_controls_visible);
+            adaptive_box.set_visible(vis.adaptive_controls_visible);
+            fixed_box.set_visible(vis.fixed_controls_visible);
+            mode_desc.set_text(focus_mode_description(normalized.mode));
+            sens_desc.set_text(drift_sensitivity_description(normalized.drift_sensitivity));
+
+            (on_change)(normalized.clone());
+            set_status(
+                &status_label,
+                if normalized.enabled {
+                    "Réglages enregistrés ✓"
+                } else {
+                    "Blocs de focus désactivés"
+                },
+                false,
+            );
+            updating.set(false);
+        })
+    };
+
+    // Enable/disable switch
+    {
+        let state_cfg = Rc::clone(&state_cfg);
+        let emit = Rc::clone(&emit_change);
+        enable_switch.connect_state_set(move |sw, active| {
+            sw.set_state(active);
+            state_cfg.borrow_mut().enabled = active;
+            emit(false);
+            glib::Propagation::Stop
+        });
+    }
+
+    // Mode toggle buttons
+    for (btn, mode) in [
+        (&btn_adaptive, FocusMode::Adaptive),
+        (&btn_fixed, FocusMode::Fixed),
+    ] {
+        let state_cfg = Rc::clone(&state_cfg);
+        let emit = Rc::clone(&emit_change);
+        btn.connect_toggled(move |toggle| {
+            if toggle.is_active() {
+                state_cfg.borrow_mut().mode = mode;
+                emit(false);
+            }
+        });
+    }
+
+    // Drift sensitivity toggle buttons
+    for (btn, sens) in [
+        (&btn_gentle, DriftSensitivity::Gentle),
+        (&btn_sens_normal, DriftSensitivity::Normal),
+        (&btn_sensitive, DriftSensitivity::Sensitive),
+    ] {
+        let state_cfg = Rc::clone(&state_cfg);
+        let emit = Rc::clone(&emit_change);
+        btn.connect_toggled(move |toggle| {
+            if toggle.is_active() {
+                state_cfg.borrow_mut().drift_sensitivity = sens;
+                emit(false);
+            }
+        });
+    }
+
+    // Spin buttons
+    connect_u32_spin(&min_block_spin, &state_cfg, &emit_change, |cfg, v| {
+        cfg.min_block_mins = v;
+    });
+    connect_u32_spin(&target_block_spin, &state_cfg, &emit_change, |cfg, v| {
+        cfg.target_block_mins = v;
+    });
+    connect_u32_spin(&max_block_spin, &state_cfg, &emit_change, |cfg, v| {
+        cfg.max_block_mins = v;
+    });
+    {
+        let state_cfg = Rc::clone(&state_cfg);
+        let emit = Rc::clone(&emit_change);
+        short_ratio_spin.connect_value_changed(move |spin| {
+            state_cfg.borrow_mut().short_break_ratio = (spin.value() / 100.0).clamp(0.05, 1.0);
+            emit(true);
+        });
+    }
+    connect_u32_spin(&short_min_spin, &state_cfg, &emit_change, |cfg, v| {
+        cfg.short_break_min_mins = v;
+    });
+    connect_u32_spin(&short_max_spin, &state_cfg, &emit_change, |cfg, v| {
+        cfg.short_break_max_mins = v;
+    });
+    connect_u32_spin(&fixed_short_spin, &state_cfg, &emit_change, |cfg, v| {
+        cfg.fixed_short_break_mins = v;
+    });
+    connect_u32_spin(&long_break_spin, &state_cfg, &emit_change, |cfg, v| {
+        cfg.long_break_mins = v;
+    });
+    connect_u32_spin(
+        &blocks_before_long_spin,
+        &state_cfg,
+        &emit_change,
+        |cfg, v| {
+            cfg.blocks_before_long_break = v;
+        },
+    );
+    connect_u32_spin(&snooze_spin, &state_cfg, &emit_change, |cfg, v| {
+        cfg.snooze_mins = v;
+    });
+    connect_u32_spin(&idle_timeout_spin, &state_cfg, &emit_change, |cfg, v| {
+        cfg.post_break_idle_mins = v;
+    });
+
+    section.append(&card);
+    section
+}
+
+fn int_spin(value: u32, min: u32, max: u32) -> SpinButton {
+    int_spin_step(value, min, max, 1)
+}
+
+fn int_spin_step(value: u32, min: u32, max: u32, step: u32) -> SpinButton {
+    let spin = SpinButton::with_range(f64::from(min), f64::from(max), f64::from(step));
+    spin.set_numeric(true);
+    spin.set_value(f64::from(value.clamp(min, max)));
+    spin.set_width_chars(4);
+    spin
+}
+
+fn spin_row(label_text: &str, spin: &SpinButton) -> GtkBox {
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    let label = Label::new(Some(label_text));
+    label.set_halign(Align::Start);
+    label.set_hexpand(true);
+    label.add_css_class("rushknow-hint");
+    row.append(&label);
+    row.append(spin);
+    row
+}
+
+fn connect_u32_spin(
+    spin: &SpinButton,
+    state_cfg: &Rc<RefCell<FocusConfig>>,
+    emit_change: &Rc<dyn Fn(bool)>,
+    setter: impl Fn(&mut FocusConfig, u32) + 'static,
+) {
+    let state_cfg = Rc::clone(state_cfg);
+    let emit = Rc::clone(emit_change);
+    spin.connect_value_changed(move |s| {
+        let v = s.value_as_int().max(0) as u32;
+        setter(&mut state_cfg.borrow_mut(), v);
+        emit(true);
+    });
 }
 
 fn build_transcription_section(

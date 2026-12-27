@@ -5,7 +5,7 @@ Rushknow is a spoken revision focus companion that monitors continuous speech an
 ## Language
 
 **Session**:
-An active period of spoken revision from start to stop, during which the learner's speech is monitored and **Nudges** may be triggered.
+An active period of spoken revision from start to stop, spanning one or more **Focus Blocks** and **Rest Breaks**, during which the learner's speech is monitored and **Nudges** may be triggered.
 _Avoid_: Run, study block, timer
 
 **Pause Budget**:
@@ -51,3 +51,19 @@ _Avoid_: Mode, profile, level, config
 **Overlay**:
 The always visible floating indicator shown above study materials during a **Session**, displaying the current state, **Pause Budget**, and manual pause or stop controls.
 _Avoid_: Widget, HUD, pill, bar, popup
+
+**Focus Block**:
+A continuous stretch of active revision within a **Session** bounded by an adaptive time window, after which a **Rest Break** may be offered.
+_Avoid_: Pomodoro, work timer, sprint, study block
+
+**Rest Break**:
+A timed recovery period within a **Session** during which speech monitoring and **Nudges** are suspended, distinct from a manual pause or a **Thinking Window**.
+_Avoid_: Pause, break timer, cooldown, timeout
+
+**Break Suggestion**:
+A non-interruptive offer presented on the **Overlay** and at a natural spoken boundary inviting the learner to start a **Rest Break**, which can be accepted, postponed, or dismissed by continuing to speak.
+_Avoid_: Break alarm, forced break, rest nudge
+
+**Focus Drift**:
+A decline in spoken engagement during a **Focus Block** relative to the learner's baseline rhythm and recent **Nudge** activity, used to time a **Break Suggestion** without cutting off active thought.
+_Avoid_: Fatigue score, distraction alert, tiredness

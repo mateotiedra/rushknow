@@ -37,6 +37,17 @@ const INSISTENT_CLIPS: &[&[u8]] = &[
     include_bytes!("../../assets/nudges/insistent_04.ogg"),
 ];
 
+const BREAK_SUGGEST_CLIPS: &[&[u8]] = &[
+    include_bytes!("../../assets/nudges/break_suggest_01.ogg"),
+    include_bytes!("../../assets/nudges/break_suggest_02.ogg"),
+    include_bytes!("../../assets/nudges/break_suggest_03.ogg"),
+];
+
+const BREAK_END_CLIPS: &[&[u8]] = &[
+    include_bytes!("../../assets/nudges/break_end_01.ogg"),
+    include_bytes!("../../assets/nudges/break_end_02.ogg"),
+];
+
 /// Draws every index once per shuffled cycle without immediate back-to-back repeats.
 struct ShuffleBag {
     len: usize,
@@ -132,6 +143,8 @@ pub struct NudgePlayer {
     checkin_bag: Arc<Mutex<ShuffleBag>>,
     thinking_end_bag: Arc<Mutex<ShuffleBag>>,
     insistent_bag: Arc<Mutex<ShuffleBag>>,
+    break_suggest_bag: Arc<Mutex<ShuffleBag>>,
+    break_end_bag: Arc<Mutex<ShuffleBag>>,
 }
 
 impl NudgePlayer {
@@ -155,6 +168,14 @@ impl NudgePlayer {
                 INSISTENT_CLIPS.len(),
                 seed ^ 0x9999_AAAA_BBBB_CCCC,
             ))),
+            break_suggest_bag: Arc::new(Mutex::new(ShuffleBag::new(
+                BREAK_SUGGEST_CLIPS.len(),
+                seed ^ 0xDDDD_EEEE_1234_5678,
+            ))),
+            break_end_bag: Arc::new(Mutex::new(ShuffleBag::new(
+                BREAK_END_CLIPS.len(),
+                seed ^ 0x8765_4321_FEDC_BA98,
+            ))),
         }
     }
 
@@ -174,40 +195,56 @@ impl NudgePlayer {
         self.mute_flag.store(false, Ordering::Release);
     }
 
+    fn draw_clip(bag: &Mutex<ShuffleBag>, clips: &'static [&'static [u8]]) -> &'static [u8] {
+        let idx = bag.lock().map(|mut bag| bag.next()).unwrap_or(0);
+        clips[idx % clips.len()]
+    }
+
+    fn chime_then_clip(
+        bag: &Mutex<ShuffleBag>,
+        clips: &'static [&'static [u8]],
+    ) -> [&'static [u8]; 2] {
+        [CHIME_CLIPS[0], Self::draw_clip(bag, clips)]
+    }
+
     /// Selects the next embedded clip for `tone` using a non-repeating shuffle bag.
     pub fn select_clip(&self, tone: NudgeTone) -> &'static [u8] {
         match tone {
             NudgeTone::PreAlert => CHIME_CLIPS[0],
-            NudgeTone::CheckIn => {
-                let idx = self
-                    .checkin_bag
-                    .lock()
-                    .map(|mut bag| bag.next())
-                    .unwrap_or(0);
-                CHECKIN_CLIPS[idx % CHECKIN_CLIPS.len()]
-            }
+            NudgeTone::CheckIn => Self::draw_clip(&self.checkin_bag, CHECKIN_CLIPS),
             NudgeTone::ThinkingWindowEnded => {
-                let idx = self
-                    .thinking_end_bag
-                    .lock()
-                    .map(|mut bag| bag.next())
-                    .unwrap_or(0);
-                THINKING_END_CLIPS[idx % THINKING_END_CLIPS.len()]
+                Self::draw_clip(&self.thinking_end_bag, THINKING_END_CLIPS)
             }
-            NudgeTone::Insistent => {
-                let idx = self
-                    .insistent_bag
-                    .lock()
-                    .map(|mut bag| bag.next())
-                    .unwrap_or(0);
-                INSISTENT_CLIPS[idx % INSISTENT_CLIPS.len()]
-            }
+            NudgeTone::Insistent => Self::draw_clip(&self.insistent_bag, INSISTENT_CLIPS),
         }
+    }
+
+    /// Builds the chime + voice clip sequence for a vocal Break Suggestion.
+    pub fn break_suggestion_sequence(&self) -> [&'static [u8]; 2] {
+        Self::chime_then_clip(&self.break_suggest_bag, BREAK_SUGGEST_CLIPS)
+    }
+
+    /// Builds the chime + voice clip sequence for Rest Break completion.
+    pub fn break_end_sequence(&self) -> [&'static [u8]; 2] {
+        Self::chime_then_clip(&self.break_end_bag, BREAK_END_CLIPS)
     }
 
     /// Plays a French spoken nudge asynchronously, cancelling any previous playback.
     pub fn play_nudge(&self, tone: NudgeTone) {
-        let clip_bytes = self.select_clip(tone);
+        self.play_sequence(vec![self.select_clip(tone)]);
+    }
+
+    /// Plays the soft chime followed by a non-repeating Break Suggestion clip asynchronously.
+    pub fn play_break_suggestion(&self) {
+        self.play_sequence(self.break_suggestion_sequence().into());
+    }
+
+    /// Plays the soft chime followed by a non-repeating Rest Break completion clip asynchronously.
+    pub fn play_break_end(&self) {
+        self.play_sequence(self.break_end_sequence().into());
+    }
+
+    fn play_sequence(&self, clips: Vec<&'static [u8]>) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut slot) = self.current.lock() {
             if let Some(prev) = slot.replace(PlaybackHandle {
@@ -228,8 +265,14 @@ impl NudgePlayer {
             .name("rushknow-nudge-player".to_string())
             .spawn(move || {
                 let _guard = guard;
-                if let Err(err) = play_ogg_blocking(clip_bytes, &cancel) {
-                    eprintln!("[rushknow-audio] impossible de jouer le nudge : {err}");
+                for clip_bytes in clips {
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(err) = play_ogg_blocking(clip_bytes, &cancel) {
+                        eprintln!("[rushknow-audio] impossible de jouer le nudge : {err}");
+                        break;
+                    }
                 }
                 sleep_echo_tail(&cancel);
             });
@@ -415,6 +458,8 @@ mod tests {
             .chain(CHECKIN_CLIPS.iter())
             .chain(THINKING_END_CLIPS.iter())
             .chain(INSISTENT_CLIPS.iter())
+            .chain(BREAK_SUGGEST_CLIPS.iter())
+            .chain(BREAK_END_CLIPS.iter())
     }
 
     #[test]
@@ -449,6 +494,40 @@ mod tests {
         let t1 = player.select_clip(NudgeTone::ThinkingWindowEnded);
         let t2 = player.select_clip(NudgeTone::ThinkingWindowEnded);
         assert_ne!(t1.as_ptr(), t2.as_ptr());
+    }
+
+    #[test]
+    fn break_suggestion_and_break_end_shuffle_bags_do_not_repeat() {
+        let player = NudgePlayer::new_with_seed(Arc::new(AtomicBool::new(false)), 99);
+
+        let mut suggest_seen = Vec::new();
+        let mut prev_suggest: Option<&'static [u8]> = None;
+        for _ in 0..BREAK_SUGGEST_CLIPS.len() * 3 {
+            let seq = player.break_suggestion_sequence();
+            assert_eq!(seq.len(), 2, "break suggestion should prepend soft chime");
+            assert_eq!(seq[0], CHIME_CLIPS[0]);
+            if let Some(p) = prev_suggest {
+                assert_ne!(seq[1], p, "break suggestion bag repeated back-to-back");
+            }
+            prev_suggest = Some(seq[1]);
+            suggest_seen.push(seq[1]);
+        }
+        let mut first_suggest_cycle: Vec<&'static [u8]> =
+            suggest_seen[..BREAK_SUGGEST_CLIPS.len()].to_vec();
+        first_suggest_cycle.sort();
+        first_suggest_cycle.dedup();
+        assert_eq!(first_suggest_cycle.len(), BREAK_SUGGEST_CLIPS.len());
+
+        let mut prev_end: Option<&'static [u8]> = None;
+        for _ in 0..BREAK_END_CLIPS.len() * 3 {
+            let seq = player.break_end_sequence();
+            assert_eq!(seq.len(), 2, "break end should prepend soft chime");
+            assert_eq!(seq[0], CHIME_CLIPS[0]);
+            if let Some(p) = prev_end {
+                assert_ne!(seq[1], p, "break end bag repeated back-to-back");
+            }
+            prev_end = Some(seq[1]);
+        }
     }
 
     #[test]

@@ -25,6 +25,12 @@ pub enum TranscriptEvent {
         segment_count: usize,
         full_markdown: String,
     },
+    MarkerAppended {
+        session_id: u64,
+        path: PathBuf,
+        segment_count: usize,
+        full_markdown: String,
+    },
     SessionFinished {
         session_id: u64,
         path: Option<PathBuf>,
@@ -41,6 +47,7 @@ impl TranscriptEvent {
     pub fn session_id(&self) -> u64 {
         match self {
             Self::SegmentTranscribed { session_id, .. }
+            | Self::MarkerAppended { session_id, .. }
             | Self::SessionFinished { session_id, .. }
             | Self::Error { session_id, .. } => *session_id,
         }
@@ -58,6 +65,10 @@ enum WorkerCommand {
         segment: AudioSegment,
         config: TranscriptionConfig,
     },
+    AppendBreakMarker {
+        session_id: u64,
+        marker_markdown: String,
+    },
     FinishSession {
         session_id: u64,
         duration_ms: u64,
@@ -73,6 +84,7 @@ struct ActiveWriterState {
     file_created: bool,
     segment_count: usize,
     full_markdown: String,
+    pending_markers: String,
     last_text_tail: Option<String>,
 }
 
@@ -85,6 +97,7 @@ impl ActiveWriterState {
             file_created: false,
             segment_count: 0,
             full_markdown: String::new(),
+            pending_markers: String::new(),
             last_text_tail: None,
         }
     }
@@ -97,6 +110,29 @@ impl ActiveWriterState {
                 file.write_all(content.as_bytes())?;
                 file.flush()
             })
+    }
+
+    fn append_marker(&mut self, marker_markdown: &str) -> Option<TranscriptEvent> {
+        if marker_markdown.is_empty() {
+            return None;
+        }
+        if !self.file_created {
+            self.pending_markers.push_str(marker_markdown);
+            return None;
+        }
+        if let Err(err) = self.append_to_disk(marker_markdown) {
+            return Some(TranscriptEvent::Error {
+                session_id: self.session_id,
+                message: format!("Impossible d'ajouter le marqueur de pause : {err}"),
+            });
+        }
+        self.full_markdown.push_str(marker_markdown);
+        Some(TranscriptEvent::MarkerAppended {
+            session_id: self.session_id,
+            path: self.path.clone(),
+            segment_count: self.segment_count,
+            full_markdown: self.full_markdown.clone(),
+        })
     }
 
     fn append_segment(&mut self, offset_ms: u64, raw_text: &str) -> Option<TranscriptEvent> {
@@ -113,7 +149,10 @@ impl ActiveWriterState {
                     });
                 }
             }
-            let initial = format!("{}{}", self.header_markdown, formatted);
+            let initial = format!(
+                "{}{}{}",
+                self.header_markdown, self.pending_markers, formatted
+            );
             if let Err(err) = fs::write(&self.path, initial.as_bytes()) {
                 return Some(TranscriptEvent::Error {
                     session_id: self.session_id,
@@ -121,6 +160,7 @@ impl ActiveWriterState {
                 });
             }
             self.file_created = true;
+            self.pending_markers.clear();
             self.full_markdown = initial;
         } else {
             if let Err(err) = self.append_to_disk(&formatted) {
@@ -240,6 +280,13 @@ impl TranscriptWorker {
         }
     }
 
+    pub fn append_break_marker(&self, session_id: u64, marker_markdown: String) {
+        let _ = self.cmd_tx.send(WorkerCommand::AppendBreakMarker {
+            session_id,
+            marker_markdown,
+        });
+    }
+
     pub fn finish_session(&self, session_id: u64, duration_ms: u64, nudge_count: u32) {
         let _ = self.cmd_tx.send(WorkerCommand::FinishSession {
             session_id,
@@ -318,6 +365,17 @@ fn run_worker_loop(
                     }
                 }
             }
+            WorkerCommand::AppendBreakMarker {
+                session_id,
+                marker_markdown,
+            } => {
+                let Some(state) = active.as_mut().filter(|s| s.session_id == session_id) else {
+                    continue;
+                };
+                if let Some(event) = state.append_marker(&marker_markdown) {
+                    let _ = event_tx.send(event);
+                }
+            }
             WorkerCommand::FinishSession {
                 session_id,
                 duration_ms,
@@ -341,10 +399,87 @@ fn run_worker_loop(
 }
 
 #[cfg(test)]
+pub(crate) fn spawn_mock_stt_server(responses: Vec<&'static str>) -> (String, JoinHandle<()>) {
+    let (url, handle, _) = spawn_mock_stt_server_counted(responses);
+    (url, handle)
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_mock_stt_server_counted(
+    responses: Vec<&'static str>,
+) -> (String, JoinHandle<()>, Arc<AtomicUsize>) {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    fn drain_http_request(stream: &mut TcpStream) {
+        let mut received = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => {
+                    received.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = received
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| p + 4)
+                    {
+                        break pos;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+
+        let headers = String::from_utf8_lossy(&received[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        let body_received = received.len().saturating_sub(header_end);
+        let mut remaining = content_length.saturating_sub(body_received);
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len());
+            match stream.read(&mut chunk[..to_read]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => remaining -= n,
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let requests_seen = Arc::new(AtomicUsize::new(0));
+    let requests_seen_srv = Arc::clone(&requests_seen);
+    let handle = thread::spawn(move || {
+        for text in responses {
+            let (mut stream, _) = listener.accept().expect("accept");
+            drain_http_request(&mut stream);
+            requests_seen_srv.fetch_add(1, Ordering::AcqRel);
+            let body = format!(r#"{{"text":"{text}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}/v1"), handle, requests_seen)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
     use rushknow_core::transcript::format_session_header;
@@ -358,26 +493,6 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for TranscriptEvent");
-    }
-
-    fn spawn_mock_stt_server(responses: Vec<&'static str>) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let handle = thread::spawn(move || {
-            for text in responses {
-                let (mut stream, _) = listener.accept().expect("accept");
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let body = format!(r#"{{"text":"{text}"}}"#);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(resp.as_bytes()).expect("write");
-            }
-        });
-        (format!("http://{addr}/v1"), handle)
     }
 
     #[test]
@@ -586,6 +701,99 @@ mod tests {
         }
         assert!(saw_finished, "expected SessionFinished event");
         assert!(saw_error, "expected Error event on footer append failure");
+
+        server.join().expect("server");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appends_break_marker_into_single_session_file_and_resumes_segments() {
+        let (api_base_url, server) =
+            spawn_mock_stt_server(vec!["Avant la pause.", "Après la pause."]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "rushknow-transcript-worker-break-marker-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let session_path = dir.join("session.md");
+        let cfg = TranscriptionConfig {
+            enabled: true,
+            api_base_url,
+            model: "test-model".to_string(),
+            ..Default::default()
+        };
+
+        let mut worker = TranscriptWorker::new();
+        let header = format_session_header("2026-12-27 16:00", "Normal", "test-model", Some("fr"));
+        worker.start_session(3, session_path.clone(), header);
+
+        worker.submit_segment(
+            3,
+            AudioSegment {
+                samples: vec![0.1; 1600],
+                offset_ms: 2_000,
+                duration_ms: 100,
+            },
+            cfg.clone(),
+        );
+        match wait_for_event(&worker) {
+            TranscriptEvent::SegmentTranscribed { segment_count, .. } => {
+                assert_eq!(segment_count, 1);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let marker = "---\n*Pause courte (05:00)*\n---\n\n".to_string();
+        worker.append_break_marker(3, marker);
+        match wait_for_event(&worker) {
+            TranscriptEvent::MarkerAppended {
+                session_id,
+                path,
+                segment_count,
+                full_markdown,
+            } => {
+                assert_eq!(session_id, 3);
+                assert_eq!(path, session_path);
+                assert_eq!(segment_count, 1);
+                assert!(full_markdown.contains("Pause courte (05:00)"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        worker.submit_segment(
+            3,
+            AudioSegment {
+                samples: vec![0.2; 1600],
+                offset_ms: 310_000,
+                duration_ms: 100,
+            },
+            cfg,
+        );
+        match wait_for_event(&worker) {
+            TranscriptEvent::SegmentTranscribed { segment_count, .. } => {
+                assert_eq!(segment_count, 2);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        worker.finish_session(3, 320_000, 0);
+        worker.shutdown();
+
+        let content = fs::read_to_string(&session_path).expect("read markdown");
+        let before_pos = content.find("Avant la pause.").expect("before segment");
+        let marker_pos = content.find("Pause courte (05:00)").expect("marker");
+        let after_pos = content.find("Après la pause.").expect("after segment");
+        assert!(before_pos < marker_pos);
+        assert!(marker_pos < after_pos);
+        assert!(content.contains("* Segments : 2"));
+
+        // Verify only one transcript file was created in the directory.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(entries, vec![session_path]);
 
         server.join().expect("server");
         let _ = fs::remove_dir_all(&dir);

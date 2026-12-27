@@ -103,10 +103,13 @@ fn start_grants_grace_period() {
     let events = session.start();
     assert_eq!(
         events,
-        vec![SessionEvent::StateChanged {
-            from: SessionState::Idle,
-            to: SessionState::Listening,
-        }]
+        vec![
+            SessionEvent::StateChanged {
+                from: SessionState::Idle,
+                to: SessionState::Listening,
+            },
+            SessionEvent::FocusBlockStarted { block_number: 1 },
+        ]
     );
     assert_eq!(session.state(), SessionState::Listening);
     assert!(session.is_active());
@@ -926,4 +929,975 @@ fn encodes_valid_mono_pcm16_wav() {
     assert_eq!(empty.len(), 44);
     assert_eq!(u32::from_le_bytes([empty[4], empty[5], empty[6], empty[7]]), 36);
     assert_eq!(u32::from_le_bytes([empty[40], empty[41], empty[42], empty[43]]), 0);
+}
+
+#[test]
+fn focus_config_defaults_and_break_duration_rules() {
+    use rushknow_core::{AppConfig, BreakKind, DriftSensitivity, FocusConfig, FocusMode};
+
+    let cfg = FocusConfig::default();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.mode, FocusMode::Adaptive);
+    assert_eq!(cfg.min_block_mins, 20);
+    assert_eq!(cfg.target_block_mins, 30);
+    assert_eq!(cfg.max_block_mins, 50);
+    assert!((cfg.short_break_ratio - 0.20).abs() < f64::EPSILON);
+    assert_eq!(cfg.short_break_min_mins, 5);
+    assert_eq!(cfg.short_break_max_mins, 10);
+    assert_eq!(cfg.fixed_short_break_mins, 5);
+    assert_eq!(cfg.long_break_mins, 15);
+    assert_eq!(cfg.blocks_before_long_break, 3);
+    assert_eq!(cfg.snooze_mins, 5);
+    assert_eq!(cfg.post_break_idle_mins, 5);
+    assert_eq!(cfg.drift_sensitivity, DriftSensitivity::Normal);
+    assert_eq!(AppConfig::default().focus, cfg);
+
+    // Adaptive short break is 20% of elapsed work, clamped to 5..=10 min.
+    assert_eq!(cfg.compute_short_break_duration(secs(10 * 60)), secs(5 * 60));
+    assert_eq!(cfg.compute_short_break_duration(secs(30 * 60)), secs(6 * 60));
+    assert_eq!(cfg.compute_short_break_duration(secs(60 * 60)), secs(10 * 60));
+
+    // Fixed mode ignores elapsed work duration.
+    let fixed = FocusConfig {
+        mode: FocusMode::Fixed,
+        fixed_short_break_mins: 7,
+        ..cfg.clone()
+    };
+    assert_eq!(fixed.compute_short_break_duration(secs(40 * 60)), secs(7 * 60));
+    assert_eq!(fixed.short_break_floor(), secs(7 * 60));
+
+    // Every N completed blocks schedules a long break.
+    assert_eq!(
+        cfg.next_break_duration(1, secs(30 * 60)),
+        (BreakKind::Short, secs(6 * 60))
+    );
+    assert_eq!(
+        cfg.next_break_duration(2, secs(30 * 60)),
+        (BreakKind::Short, secs(6 * 60))
+    );
+    assert_eq!(
+        cfg.next_break_duration(3, secs(30 * 60)),
+        (BreakKind::Long, secs(15 * 60))
+    );
+}
+
+#[test]
+fn focus_block_advances_during_active_states_freezes_on_pause_and_resets_after_long_pause() {
+    let mut session = Session::new(Preset::Normal);
+    assert_eq!(session.focus_block_number(), 0);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+
+    let start_events = session.start();
+    assert!(start_events.contains(&SessionEvent::FocusBlockStarted { block_number: 1 }));
+    assert_eq!(session.focus_block_number(), 1);
+
+    // Listening advances the block clock.
+    session.tick(secs(10), VadSignal::Silence);
+    assert_eq!(session.focus_block_elapsed(), secs(10));
+
+    // Speaking advances the block clock.
+    session.tick(secs(15), VadSignal::Speech);
+    assert_eq!(session.state(), SessionState::Speaking);
+    assert_eq!(session.focus_block_elapsed(), secs(25));
+
+    // Thinking window advances the block clock.
+    session.start_thinking(Some(secs(30)));
+    assert_eq!(session.state(), SessionState::Thinking);
+    session.tick(secs(20), VadSignal::Silence);
+    assert_eq!(session.focus_block_elapsed(), secs(45));
+
+    // Manual pause freezes the block clock.
+    session.pause();
+    assert_eq!(session.state(), SessionState::Paused);
+    session.tick(secs(60), VadSignal::Silence);
+    assert_eq!(session.focus_block_elapsed(), secs(45));
+
+    // Resuming after a short pause (< 5 min default floor) preserves block progress.
+    session.resume();
+    assert_eq!(session.state(), SessionState::Listening);
+    assert_eq!(session.focus_block_elapsed(), secs(45));
+
+    // Resuming after a pause >= short break floor (5 min) resets the Focus Block.
+    session.pause();
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    session.resume();
+    assert_eq!(session.state(), SessionState::Listening);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(
+        session.remaining_budget(),
+        session.preset_config().grace_period
+    );
+}
+
+#[test]
+fn manual_break_scales_duration_ignores_vad_and_schedules_long_break_every_n_blocks() {
+    use rushknow_core::BreakKind;
+
+    let mut session = Session::new(Preset::Normal);
+    // Starting a break while idle is a no-op.
+    assert!(session.start_break().is_empty());
+    assert_eq!(session.state(), SessionState::Idle);
+
+    session.start();
+    // Advance 30 minutes of active work in block 1 -> 20% = 6 min short break.
+    session.tick(secs(30 * 60), VadSignal::Speech);
+    let ev = session.start_break();
+    assert!(ev.contains(&SessionEvent::StateChanged {
+        from: SessionState::Speaking,
+        to: SessionState::OnBreak,
+    }));
+    assert!(ev.contains(&SessionEvent::BreakStarted {
+        kind: BreakKind::Short,
+        duration: secs(6 * 60),
+    }));
+    assert_eq!(session.state(), SessionState::OnBreak);
+    assert_eq!(session.break_kind(), Some(BreakKind::Short));
+    assert_eq!(session.break_remaining(), secs(6 * 60));
+    assert_eq!(session.completed_blocks_in_cycle(), 1);
+    assert!(!session.is_active());
+
+    // During OnBreak, speech and silence VAD input and nudges are completely ignored.
+    let budget_before = session.remaining_budget();
+    let nudges_before = session.nudge_count();
+    let speech_ev = session.tick(secs(60), VadSignal::Speech);
+    assert!(speech_ev.is_empty());
+    let silence_ev = session.tick(secs(60), VadSignal::Silence);
+    assert!(silence_ev.is_empty());
+    assert_eq!(session.state(), SessionState::OnBreak);
+    assert_eq!(session.remaining_budget(), budget_before);
+    assert_eq!(session.nudge_count(), nudges_before);
+    assert_eq!(session.break_remaining(), secs(4 * 60));
+
+    // Pause does not cancel a Rest Break.
+    assert!(session.pause().is_empty());
+    assert_eq!(session.state(), SessionState::OnBreak);
+
+    // Explicit early resume ends the break and starts block 2 with a fresh grace period.
+    let early = session.end_break();
+    assert!(early.contains(&SessionEvent::BreakEnded));
+    assert!(early.contains(&SessionEvent::FocusBlockStarted { block_number: 2 }));
+    assert_eq!(session.state(), SessionState::Listening);
+    assert_eq!(session.focus_block_number(), 2);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(
+        session.remaining_budget(),
+        session.preset_config().grace_period
+    );
+
+    // Block 2: manual break before minimum work duration (2 min) clamps to 5 min floor.
+    session.tick(secs(2 * 60), VadSignal::Speech);
+    let b2 = session.start_break();
+    assert!(b2.contains(&SessionEvent::BreakStarted {
+        kind: BreakKind::Short,
+        duration: secs(5 * 60),
+    }));
+    assert_eq!(session.completed_blocks_in_cycle(), 2);
+    // Resume via resume() also ends break early.
+    session.resume();
+    assert_eq!(session.state(), SessionState::Listening);
+    assert_eq!(session.focus_block_number(), 3);
+
+    // Block 3: completing the 3rd block triggers a 15 min Long break and resets cycle after.
+    let b3 = session.start_break();
+    assert!(b3.contains(&SessionEvent::BreakStarted {
+        kind: BreakKind::Long,
+        duration: secs(15 * 60),
+    }));
+    assert_eq!(session.break_kind(), Some(BreakKind::Long));
+    assert_eq!(session.completed_blocks_in_cycle(), 3);
+    session.end_break();
+    assert_eq!(session.completed_blocks_in_cycle(), 0);
+    assert_eq!(session.focus_block_number(), 4);
+}
+
+#[test]
+fn break_expiry_enters_awaiting_resume_without_nudges_and_resumes_or_pauses_on_timeout() {
+    let mut session = Session::new(Preset::Normal);
+    let warmup = session.preset_config().warmup_threshold;
+    session.start();
+    session.start_break();
+    assert_eq!(session.state(), SessionState::OnBreak);
+
+    // Exhaust the 5-minute short break countdown.
+    let end_ev = session.tick(secs(5 * 60), VadSignal::Silence);
+    assert!(end_ev.contains(&SessionEvent::BreakEnded));
+    assert!(end_ev.contains(&SessionEvent::StateChanged {
+        from: SessionState::OnBreak,
+        to: SessionState::AwaitingResume,
+    }));
+    assert_eq!(session.state(), SessionState::AwaitingResume);
+
+    // Silence before post-break idle timeout (5 min) emits no nudges and stays awaiting resume.
+    let wait_ev = session.tick(secs(60), VadSignal::Silence);
+    assert!(wait_ev.is_empty());
+    assert_eq!(session.state(), SessionState::AwaitingResume);
+    assert_eq!(session.nudge_count(), 0);
+
+    // Short isolated speech below warmup does not exit AwaitingResume.
+    let short_speech = warmup / 2;
+    let short_ev = session.tick(short_speech, VadSignal::Speech);
+    assert!(short_ev.is_empty());
+    assert_eq!(session.state(), SessionState::AwaitingResume);
+
+    // Sustained speech burst exits AwaitingResume into Speaking and starts Block 2 with fresh grace.
+    let burst_ev = session.tick(warmup, VadSignal::Speech);
+    assert!(burst_ev.contains(&SessionEvent::StateChanged {
+        from: SessionState::AwaitingResume,
+        to: SessionState::Speaking,
+    }));
+    assert!(burst_ev.contains(&SessionEvent::FocusBlockStarted { block_number: 2 }));
+    assert!(burst_ev.contains(&SessionEvent::SpeechBurstStarted));
+    assert_eq!(session.state(), SessionState::Speaking);
+    assert_eq!(session.focus_block_number(), 2);
+    assert_eq!(
+        session.remaining_budget(),
+        session.preset_config().grace_period
+    );
+
+    // Second break: exceeding post-break idle timeout transitions cleanly to Paused.
+    session.start_break();
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::AwaitingResume);
+    let timeout_ev = session.tick(secs(5 * 60), VadSignal::Silence);
+    assert!(timeout_ev.contains(&SessionEvent::StateChanged {
+        from: SessionState::AwaitingResume,
+        to: SessionState::Paused,
+    }));
+    assert_eq!(session.state(), SessionState::Paused);
+    assert_eq!(session.nudge_count(), 0);
+
+    // Explicit resume from AwaitingResume also starts next Focus Block with fresh grace period.
+    // This 3rd break is a 15-minute long break.
+    session.resume();
+    session.start_break();
+    session.tick(secs(15 * 60), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::AwaitingResume);
+    let resume_ev = session.resume();
+    assert!(resume_ev.contains(&SessionEvent::FocusBlockStarted { block_number: 3 }));
+    assert_eq!(session.completed_blocks_in_cycle(), 0);
+    assert_eq!(session.state(), SessionState::Listening);
+    assert_eq!(
+        session.remaining_budget(),
+        session.preset_config().grace_period
+    );
+}
+
+#[test]
+fn fixed_mode_respects_min_block_duration_and_suggests_at_interval() {
+    use rushknow_core::{
+        BreakKind, BreakSuggestionReason, BreakSuggestionState, FocusConfig, FocusMode,
+    };
+
+    let cfg = FocusConfig {
+        mode: FocusMode::Fixed,
+        min_block_mins: 20,
+        target_block_mins: 15, // below min_block_mins to prove min gate wins
+        max_block_mins: 50,
+        fixed_short_break_mins: 5,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 42, cfg);
+    session.start();
+
+    // At 15 min (past target, below min), no suggestion may fire even at a safe boundary.
+    let early = session.tick(secs(15 * 60), VadSignal::Speech);
+    assert!(early
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+
+    // Reach 20 min (min_block_mins) while speaking: staged as Pending, not emitted mid-speech.
+    let at_min_speaking = session.tick(secs(5 * 60), VadSignal::Speech);
+    assert!(at_min_speaking
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Pending
+    );
+    assert_eq!(
+        session.break_suggestion_reason(),
+        Some(BreakSuggestionReason::FixedInterval)
+    );
+
+    // Returning to listening silence (safe boundary) emits the Break Suggestion.
+    let silence_step = session.preset_config().pause_tolerance;
+    let at_boundary = session.tick(secs(120).max(silence_step), VadSignal::Silence);
+    assert!(at_boundary.contains(&SessionEvent::BreakSuggested {
+        kind: BreakKind::Short,
+        duration: secs(5 * 60),
+        reason: BreakSuggestionReason::FixedInterval,
+    }));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+    assert_eq!(
+        session.break_suggestion_reason(),
+        Some(BreakSuggestionReason::FixedInterval)
+    );
+}
+
+#[test]
+fn adaptive_ceiling_defers_during_speech_burst_and_thinking_window_until_safe_boundary() {
+    use rushknow_core::{BreakKind, BreakSuggestionReason, BreakSuggestionState};
+
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+
+    // Reach the 50-minute hard ceiling while actively speaking.
+    let mid_speech = session.tick(secs(50 * 60), VadSignal::Speech);
+    assert!(mid_speech
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Pending
+    );
+    assert_eq!(
+        session.break_suggestion_reason(),
+        Some(BreakSuggestionReason::HardCeiling)
+    );
+
+    // Silence that returns to Listening (without depleting Pause Budget) emits at safe boundary.
+    let to_listening = session.tick(secs(2), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::Listening);
+    assert!(to_listening.contains(&SessionEvent::BreakSuggested {
+        kind: BreakKind::Short,
+        duration: secs(10 * 60), // 20% of 50m = 10m
+        reason: BreakSuggestionReason::HardCeiling,
+    }));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+
+    // Fresh session: crossing hard ceiling inside a Thinking Window stays Pending until it ends.
+    let mut s2 = Session::new(Preset::Normal);
+    s2.start();
+    s2.tick(secs(49 * 60), VadSignal::Speech);
+    s2.start_thinking(Some(secs(120)));
+    let in_thinking = s2.tick(secs(90), VadSignal::Silence);
+    assert_eq!(s2.state(), SessionState::Thinking);
+    assert!(in_thinking
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(s2.break_suggestion_state(), BreakSuggestionState::Pending);
+
+    // When the Thinking Window ends and enters Nudging (safe boundary), suggestion emits.
+    let think_end = s2.tick(secs(30), VadSignal::Silence);
+    assert_eq!(s2.state(), SessionState::Nudging);
+    assert!(think_end.contains(&SessionEvent::BreakSuggested {
+        kind: BreakKind::Short,
+        duration: secs(10 * 60),
+        reason: BreakSuggestionReason::HardCeiling,
+    }));
+    assert_eq!(s2.break_suggestion_state(), BreakSuggestionState::Active);
+}
+
+#[test]
+fn resuming_speech_burst_auto_dismisses_active_suggestion_and_snooze_cooldown_gates_reoffer() {
+    use rushknow_core::{BreakSuggestionReason, BreakSuggestionState, FocusConfig};
+
+    let cfg = FocusConfig {
+        snooze_mins: 5,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 7, cfg);
+    let warmup = session.preset_config().warmup_threshold;
+    session.start();
+
+    // Hit 50-min hard ceiling, then pause to Listening so suggestion becomes Active.
+    session.tick(secs(50 * 60), VadSignal::Speech);
+    session.tick(secs(2), VadSignal::Silence);
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+
+    // Short isolated speech below warmup does not dismiss the active suggestion.
+    let short_ev = session.tick(warmup / 2, VadSignal::Speech);
+    assert!(!short_ev.contains(&SessionEvent::BreakSuggestionDismissed));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+
+    // Crossing warmup starts a Speech Burst -> auto-dismisses and starts 5 min snooze cooldown.
+    let burst_ev = session.tick(warmup, VadSignal::Speech);
+    assert!(burst_ev.contains(&SessionEvent::SpeechBurstStarted));
+    assert!(burst_ev.contains(&SessionEvent::BreakSuggestionDismissed));
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+    assert_eq!(session.snooze_remaining(), secs(5 * 60));
+
+    // During snooze cooldown, even returning to Listening silence emits nothing.
+    session.tick(secs(4 * 60), VadSignal::Speech);
+    let during_cooldown = session.tick(secs(2), VadSignal::Silence);
+    assert!(during_cooldown
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+    assert!(session.snooze_remaining() > Duration::ZERO);
+
+    // Exhaust remaining cooldown, then return to safe boundary -> suggestion fires again.
+    session.tick(secs(60), VadSignal::Speech);
+    let after_cooldown = session.tick(secs(2), VadSignal::Silence);
+    assert!(after_cooldown
+        .iter()
+        .any(|e| matches!(e, SessionEvent::BreakSuggested {
+            reason: BreakSuggestionReason::HardCeiling,
+            ..
+        })));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+
+    // Explicit snooze clears Active suggestion and starts cooldown again.
+    let snooze_ev = session.snooze();
+    assert_eq!(snooze_ev, vec![SessionEvent::BreakSuggestionDismissed]);
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+    assert_eq!(session.snooze_remaining(), secs(5 * 60));
+    // Snoozing again when nothing is pending/active is a no-op.
+    assert!(session.snooze().is_empty());
+}
+
+#[test]
+fn disabled_focus_config_never_suggests_breaks() {
+    use rushknow_core::{BreakSuggestionState, FocusConfig};
+
+    let cfg = FocusConfig {
+        enabled: false,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 1, cfg);
+    session.start();
+    let ev = session.tick(secs(60 * 60), VadSignal::Speech);
+    assert!(ev
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    let ev2 = session.tick(secs(2), VadSignal::Silence);
+    assert!(ev2
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+}
+
+#[test]
+fn disabling_focus_blocks_mid_session_reverts_to_unbounded_revision() {
+    use rushknow_core::FocusConfig;
+
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+    session.tick(secs(120), VadSignal::Speech);
+    assert_eq!(session.focus_block_number(), 1);
+    assert_eq!(session.focus_block_elapsed(), secs(120));
+
+    let disabled = FocusConfig {
+        enabled: false,
+        ..FocusConfig::default()
+    };
+    session.set_focus_config(disabled);
+    assert!(!session.focus_config().enabled);
+    assert_eq!(session.focus_block_number(), 0);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(session.focus_block_progress(), 0.0);
+
+    session.tick(secs(60), VadSignal::Speech);
+    assert_eq!(session.focus_block_number(), 0);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(session.focus_block_progress(), 0.0);
+}
+
+#[test]
+fn formats_short_and_long_break_markers() {
+    use rushknow_core::transcript::format_break_marker;
+    use rushknow_core::BreakKind;
+
+    let short_marker = format_break_marker(BreakKind::Short, secs(5 * 60));
+    assert!(short_marker.contains("Pause courte"));
+    assert!(short_marker.contains("05:00"));
+    assert!(short_marker.starts_with("---\n"));
+    assert!(short_marker.ends_with("\n\n"));
+
+    let long_marker = format_break_marker(BreakKind::Long, secs(15 * 60));
+    assert!(long_marker.contains("Pause longue"));
+    assert!(long_marker.contains("15:00"));
+    assert!(long_marker.starts_with("---\n"));
+    assert!(long_marker.ends_with("\n\n"));
+}
+
+#[test]
+fn focus_drift_learns_baseline_during_warmup_phase() {
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+
+    assert!(session.focus_drift().in_warmup);
+    assert_eq!(session.focus_drift().baseline.sample_burst_count, 0);
+    assert_eq!(session.focus_drift().baseline.avg_burst_duration, None);
+
+    // Run 6 steady cycles during the 5-minute warmup: 10s speech + 5s silence = 15s (90s total).
+    for _ in 0..6 {
+        for _ in 0..10 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..5 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+
+    let snap = session.focus_drift();
+    assert!(snap.in_warmup);
+    assert_eq!(snap.baseline.sample_burst_count, 6);
+    let avg_burst = snap.baseline.avg_burst_duration.unwrap().as_secs_f64();
+    assert!(
+        (avg_burst - 10.0).abs() <= 1.0,
+        "expected baseline avg burst ~10s, got {avg_burst}"
+    );
+    let ratio = snap.baseline.speech_ratio.unwrap();
+    assert!(
+        (ratio - (10.0 / 15.0)).abs() <= 0.05,
+        "expected baseline speech ratio ~0.667, got {ratio}"
+    );
+
+    // Advance past the 5-minute warmup with steady speech + silence.
+    for _ in 0..14 {
+        for _ in 0..10 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..5 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+
+    let baseline_after_warmup = session.focus_drift().baseline;
+    assert!(!session.focus_drift().in_warmup);
+
+    // Post-warmup degraded bursts must not overwrite the learned baseline.
+    for _ in 0..4 {
+        for _ in 0..2 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..6 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+
+    let snap_later = session.focus_drift();
+    assert_eq!(
+        snap_later.baseline.sample_burst_count,
+        baseline_after_warmup.sample_burst_count
+    );
+    assert_eq!(
+        snap_later.baseline.avg_burst_duration,
+        baseline_after_warmup.avg_burst_duration
+    );
+    assert_eq!(
+        snap_later.baseline.speech_ratio,
+        baseline_after_warmup.speech_ratio
+    );
+}
+
+#[test]
+fn adaptive_focus_drift_triggers_break_suggestion_on_relative_decline() {
+    use rushknow_core::{BreakKind, BreakSuggestionReason, BreakSuggestionState};
+
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+
+    // Strong warmup baseline (5 min+): 14s speech + 3s silence cycles.
+    for _ in 0..20 {
+        for _ in 0..14 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..3 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+    assert!(!session.focus_drift().in_warmup);
+
+    // Stay steady until ~19m 50s elapsed.
+    for _ in 0..50 {
+        for _ in 0..14 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..3 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+    assert!(session.focus_block_elapsed() < secs(20 * 60));
+
+    // Moderate relative decline before 20 min must NOT emit a Break Suggestion.
+    for _ in 0..5 {
+        for _ in 0..5 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..5 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+
+    // Continue shorter bursts + higher silence ratio across the 20-minute gate (zero nudges).
+    let mut suggested_events = Vec::new();
+    for _ in 0..20 {
+        for _ in 0..5 {
+            suggested_events.extend(session.tick(secs(1), VadSignal::Speech));
+        }
+        for _ in 0..5 {
+            suggested_events.extend(session.tick(secs(1), VadSignal::Silence));
+        }
+        if session.break_suggestion_state() == BreakSuggestionState::Active {
+            break;
+        }
+    }
+
+    assert!(session.focus_block_elapsed() >= secs(20 * 60));
+    assert!(session.focus_block_elapsed() < secs(50 * 60));
+    assert_eq!(session.focus_drift().recent_nudges, 0);
+    assert!(!session.focus_drift().auto_pause_evidence);
+    assert!(suggested_events.iter().any(|e| matches!(
+        e,
+        SessionEvent::BreakSuggested {
+            kind: BreakKind::Short,
+            reason: BreakSuggestionReason::FocusDrift,
+            ..
+        }
+    )));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+    assert_eq!(
+        session.break_suggestion_reason(),
+        Some(BreakSuggestionReason::FocusDrift)
+    );
+}
+
+#[test]
+fn sensitivity_tiers_adjust_how_eagerly_focus_drift_triggers() {
+    use rushknow_core::{BreakSuggestionReason, BreakSuggestionState, DriftSensitivity, FocusConfig};
+
+    fn run_moderate_drift(sensitivity: DriftSensitivity) -> (bool, f64) {
+        let cfg = FocusConfig {
+            drift_sensitivity: sensitivity,
+            ..FocusConfig::default()
+        };
+        let mut session = Session::new_with_focus(Preset::Normal, 11, cfg);
+        session.start();
+
+        // Warmup baseline: 12s speech + 3s silence (ratio = 0.80).
+        for _ in 0..20 {
+            for _ in 0..12 {
+                session.tick(secs(1), VadSignal::Speech);
+            }
+            for _ in 0..3 {
+                session.tick(secs(1), VadSignal::Silence);
+            }
+        }
+        // Steady until 20 minutes.
+        for _ in 0..60 {
+            for _ in 0..12 {
+                session.tick(secs(1), VadSignal::Speech);
+            }
+            for _ in 0..3 {
+                session.tick(secs(1), VadSignal::Silence);
+            }
+        }
+        assert!(session.focus_block_elapsed() >= secs(20 * 60));
+
+        // Moderate drift for ~5 minutes to fill the rolling window:
+        // shorter 7s bursts + 4s silence (ratio ~0.64 vs baseline 0.80, burst drop ~0.42).
+        // Score lands between Sensitive (0.30) and Gentle (0.62).
+        for _ in 0..27 {
+            for _ in 0..7 {
+                session.tick(secs(1), VadSignal::Speech);
+            }
+            for _ in 0..4 {
+                session.tick(secs(1), VadSignal::Silence);
+            }
+            if session.break_suggestion_state() == BreakSuggestionState::Active {
+                break;
+            }
+        }
+
+        let snap = session.focus_drift();
+        let triggered_drift = session.break_suggestion_state() == BreakSuggestionState::Active
+            && session.break_suggestion_reason() == Some(BreakSuggestionReason::FocusDrift);
+        (triggered_drift, snap.drift_score)
+    }
+
+    let (sensitive_triggered, sensitive_score) = run_moderate_drift(DriftSensitivity::Sensitive);
+    let (gentle_triggered, gentle_score) = run_moderate_drift(DriftSensitivity::Gentle);
+
+    assert!(
+        sensitive_triggered,
+        "expected Sensitive to trigger at drift_score={sensitive_score}"
+    );
+    assert!(
+        !gentle_triggered,
+        "expected Gentle not to trigger at drift_score={gentle_score}"
+    );
+}
+
+#[test]
+fn absolute_nudge_cluster_triggers_focus_drift_suggestion() {
+    use rushknow_core::{BreakSuggestionReason, BreakSuggestionState, DriftSensitivity, FocusConfig};
+
+    let cfg = FocusConfig {
+        drift_sensitivity: DriftSensitivity::Normal, // 3 nudges guardrail
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 3, cfg);
+    session.start();
+
+    // Advance past min_block_mins with calm speech so relative drift stays flat.
+    session.tick(secs(21 * 60), VadSignal::Speech);
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+
+    // Silence until 3 nudges fire inside the rolling window.
+    let mut suggested = false;
+    for _ in 0..120 {
+        let ev = session.tick(secs(1), VadSignal::Silence);
+        if ev.iter().any(|e| {
+            matches!(
+                e,
+                SessionEvent::BreakSuggested {
+                    reason: BreakSuggestionReason::FocusDrift,
+                    ..
+                }
+            )
+        }) {
+            suggested = true;
+            break;
+        }
+        if session.state() == SessionState::Paused {
+            break;
+        }
+    }
+
+    assert!(
+        session.focus_drift().recent_nudges >= 3,
+        "expected >= 3 recent nudges, got {}",
+        session.focus_drift().recent_nudges
+    );
+    assert!(suggested, "expected FocusDrift suggestion from nudge cluster");
+}
+
+#[test]
+fn auto_pause_freezes_block_timer_records_drift_evidence_and_long_pause_resets_baseline() {
+    use rushknow_core::{BreakSuggestionReason, BreakSuggestionState, FocusConfig};
+
+    let cfg = FocusConfig {
+        min_block_mins: 20,
+        short_break_min_mins: 5,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 9, cfg);
+    session.start();
+
+    // Learn a warmup baseline: 10s speech + 4s silence bursts.
+    for _ in 0..8 {
+        for _ in 0..10 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..4 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+    assert!(session.focus_drift().baseline.sample_burst_count >= 5);
+
+    // Advance to ~17 min (still well below min_block_mins = 20m even with silence drain).
+    session.tick(secs(15 * 60), VadSignal::Speech);
+    assert!(session.focus_block_elapsed() < secs(18 * 60));
+    assert!(!session.focus_drift().auto_pause_evidence);
+
+    // Silence until AutoPaused triggers before min_block_mins (no suggestion yet).
+    let mut auto_paused = false;
+    for _ in 0..200 {
+        let ev = session.tick(secs(1), VadSignal::Silence);
+        if ev.contains(&SessionEvent::AutoPaused) {
+            auto_paused = true;
+            break;
+        }
+    }
+    assert!(auto_paused);
+    assert_eq!(session.state(), SessionState::Paused);
+    assert!(session.focus_drift().auto_pause_evidence);
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+
+    // While paused, Focus Block timer stays frozen.
+    let elapsed_at_pause = session.focus_block_elapsed();
+    session.tick(secs(60), VadSignal::Silence);
+    assert_eq!(session.focus_block_elapsed(), elapsed_at_pause);
+
+    // Resume after a short pause (60s < 5m): drift evidence persists and fires once eligible.
+    session.resume();
+    assert_eq!(session.state(), SessionState::Listening);
+    assert!(session.focus_drift().auto_pause_evidence);
+    session.tick(secs(5 * 60), VadSignal::Speech);
+    assert!(session.focus_block_elapsed() >= secs(20 * 60));
+    let ev_at_boundary = session.tick(secs(2), VadSignal::Silence);
+    assert!(ev_at_boundary.iter().any(|e| matches!(
+        e,
+        SessionEvent::BreakSuggested {
+            reason: BreakSuggestionReason::FocusDrift,
+            ..
+        }
+    )));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+
+    // Long manual pause (>= 5m) resets Focus Block AND Focus Drift baseline and evidence.
+    session.pause();
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    session.resume();
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    let reset_snap = session.focus_drift();
+    assert!(reset_snap.in_warmup);
+    assert!(!reset_snap.auto_pause_evidence);
+    assert_eq!(reset_snap.baseline.sample_burst_count, 0);
+    assert_eq!(reset_snap.baseline.avg_burst_duration, None);
+    assert_eq!(reset_snap.baseline.speech_ratio, None);
+    assert_eq!(reset_snap.recent_nudges, 0);
+}
+
+#[test]
+fn thinking_window_counts_as_work_without_penalizing_focus_drift() {
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+
+    // Record steady speech + silence in warmup.
+    for _ in 0..6 {
+        for _ in 0..10 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..4 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+    let before = session.focus_drift();
+
+    // Enter a 3-minute Thinking Window: silence ticks inside must not add silence samples or drift.
+    session.start_thinking(Some(secs(180)));
+    session.tick(secs(120), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::Thinking);
+
+    let during = session.focus_drift();
+    assert_eq!(during.baseline.silence_time, before.baseline.silence_time);
+    assert_eq!(during.baseline.speech_time, before.baseline.speech_time);
+    assert_eq!(during.baseline.speech_ratio, before.baseline.speech_ratio);
+    assert_eq!(during.recent_nudges, 0);
+    assert_eq!(during.recent_pre_alerts, 0);
+    assert!(!during.auto_pause_evidence);
+    assert!(session.focus_block_elapsed() >= secs(6 * 14 + 120));
+}
+
+#[test]
+fn set_preset_resets_focus_drift_baseline_for_new_preset() {
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+
+    for _ in 0..4 {
+        for _ in 0..10 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..4 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+    assert!(session.focus_drift().baseline.sample_burst_count >= 3);
+
+    session.set_preset(Preset::Strict);
+    let snap = session.focus_drift();
+    assert_eq!(snap.baseline.sample_burst_count, 0);
+    assert_eq!(snap.baseline.avg_burst_duration, None);
+    assert_eq!(snap.baseline.speech_ratio, None);
+    assert_eq!(snap.recent_nudges, 0);
+    assert_eq!(snap.recent_pre_alerts, 0);
+    assert!(!snap.auto_pause_evidence);
+}
+
+#[test]
+fn start_break_is_noop_when_focus_config_disabled() {
+    use rushknow_core::FocusConfig;
+
+    let cfg = FocusConfig {
+        enabled: false,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 1, cfg);
+    session.start();
+    assert_eq!(session.state(), SessionState::Listening);
+
+    let events = session.start_break();
+    assert!(events.is_empty());
+    assert_eq!(session.state(), SessionState::Listening);
+    assert_eq!(session.break_kind(), None);
+    assert_eq!(session.completed_blocks_in_cycle(), 0);
+}
+
+#[test]
+fn auto_pause_evidence_expires_after_rolling_window() {
+    use rushknow_core::FocusDriftTracker;
+
+    let mut tracker = FocusDriftTracker::new(secs(20 * 60));
+    tracker.record_auto_pause(secs(10 * 60));
+    assert!(tracker.snapshot(secs(10 * 60), 1.0, rushknow_core::DriftSensitivity::Normal).auto_pause_evidence);
+    assert!(tracker.should_suggest_break(secs(12 * 60), 1.0, rushknow_core::DriftSensitivity::Normal));
+
+    // Exactly at the rolling window edge (5 min later), still active.
+    assert!(tracker.snapshot(secs(15 * 60), 1.0, rushknow_core::DriftSensitivity::Normal).auto_pause_evidence);
+
+    // After sustained recovery beyond the 5-minute rolling window, evidence expires.
+    tracker.record_speech(secs(15 * 60 + 1), secs(1), true, secs(1));
+    let recovered = tracker.snapshot(secs(15 * 60 + 1), 1.0, rushknow_core::DriftSensitivity::Normal);
+    assert!(!recovered.auto_pause_evidence);
+    assert!(!recovered.triggered);
+}
+
+#[test]
+fn post_break_idle_timeout_resets_focus_drift_and_stale_break_state() {
+    use rushknow_core::{BreakSuggestionState, FocusConfig};
+
+    let cfg = FocusConfig {
+        min_block_mins: 20,
+        post_break_idle_mins: 5,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 5, cfg);
+    session.start();
+
+    // Learn baseline during warmup.
+    for _ in 0..4 {
+        for _ in 0..10 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..4 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+    assert!(session.focus_drift().baseline.sample_burst_count >= 3);
+
+    // Start a break and let it complete into AwaitingResume.
+    session.start_break();
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::AwaitingResume);
+
+    // Stay silent until post_break_idle_timeout expires into Paused.
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::Paused);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+    assert_eq!(session.break_suggestion_reason(), None);
+    assert_eq!(session.snooze_remaining(), Duration::ZERO);
+
+    let snap = session.focus_drift();
+    assert!(snap.in_warmup);
+    assert_eq!(snap.baseline.sample_burst_count, 0);
+    assert_eq!(snap.baseline.avg_burst_duration, None);
+    assert_eq!(snap.baseline.speech_ratio, None);
+    assert!(!snap.auto_pause_evidence);
 }
