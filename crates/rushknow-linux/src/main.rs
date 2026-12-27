@@ -167,7 +167,8 @@ impl AppState {
             SessionState::Paused
             | SessionState::OnBreak
             | SessionState::AwaitingResume => {
-                self.session.resume();
+                let events = self.session.resume();
+                self.handle_session_events(&events);
             }
         }
         self.refresh_overlay();
@@ -175,7 +176,8 @@ impl AppState {
 
     fn take_break(&mut self) {
         self.player.stop();
-        self.session.start_break();
+        let events = self.session.start_break();
+        self.handle_session_events(&events);
         self.refresh_overlay();
     }
 
@@ -187,10 +189,37 @@ impl AppState {
     fn toggle_break(&mut self) {
         match self.session.state() {
             SessionState::OnBreak | SessionState::AwaitingResume => {
-                self.session.resume();
+                let events = self.session.resume();
+                self.handle_session_events(&events);
                 self.refresh_overlay();
             }
             _ => self.take_break(),
+        }
+    }
+
+    fn handle_session_events(&mut self, events: &[SessionEvent]) {
+        for event in events {
+            match *event {
+                SessionEvent::PreAlert => {
+                    self.player.play_nudge(NudgeTone::PreAlert);
+                }
+                SessionEvent::Nudge(nudge) => {
+                    self.transcript.record_nudge();
+                    self.player.play_nudge(nudge.tone);
+                }
+                SessionEvent::AutoPaused => {
+                    self.transcript
+                        .flush_pending_segment(&self.config.transcription);
+                }
+                SessionEvent::BreakStarted { kind, duration } => {
+                    self.transcript
+                        .on_break_started(&self.config.transcription, kind, duration);
+                }
+                SessionEvent::BreakEnded | SessionEvent::FocusBlockStarted { .. } => {
+                    self.transcript.on_break_ended();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -296,22 +325,7 @@ impl AppState {
                 .on_audio_tick(dt, &samples, signal, &self.config.transcription);
 
             let events = self.session.tick(session_dt, signal);
-            for event in events {
-                match event {
-                    SessionEvent::PreAlert => {
-                        self.player.play_nudge(NudgeTone::PreAlert);
-                    }
-                    SessionEvent::Nudge(nudge) => {
-                        self.transcript.record_nudge();
-                        self.player.play_nudge(nudge.tone);
-                    }
-                    SessionEvent::AutoPaused => {
-                        self.transcript
-                            .flush_pending_segment(&self.config.transcription);
-                    }
-                    _ => {}
-                }
-            }
+            self.handle_session_events(&events);
         } else if self.session.state() == SessionState::AwaitingResume {
             let (signal, session_dt) = match self.vad.poll_with_barge_in() {
                 VadPollOutcome::Normal(signal, _) => (signal, dt),
@@ -323,7 +337,8 @@ impl AppState {
                     (VadSignal::Speech, dt.max(confirmed_duration))
                 }
             };
-            let _ = self.session.tick(session_dt, signal);
+            let events = self.session.tick(session_dt, signal);
+            self.handle_session_events(&events);
         } else {
             // Drain any stale audio while idle, paused, or on break without running VAD transitions.
             let _ = self.vad.poll_with_barge_in();
@@ -331,7 +346,8 @@ impl AppState {
                 self.session.state(),
                 SessionState::Paused | SessionState::OnBreak
             ) {
-                let _ = self.session.tick(dt, VadSignal::Muted);
+                let events = self.session.tick(dt, VadSignal::Muted);
+                self.handle_session_events(&events);
             }
         }
 

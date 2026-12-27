@@ -3,9 +3,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::Local;
-use rushknow_core::config::TranscriptionConfig;
+use rushknow_core::config::{BreakKind, TranscriptionConfig};
 use rushknow_core::preset::Preset;
-use rushknow_core::transcript::format_session_header;
+use rushknow_core::transcript::{format_break_marker, format_session_header};
 use rushknow_core::{SessionState, SpeechSegmenter, VadSignal};
 
 use crate::transcript::{
@@ -24,6 +24,7 @@ pub struct TranscriptController {
     latest_session_id: u64,
     active_session_elapsed: Duration,
     session_total_nudges: u32,
+    on_break: bool,
     view_state: TranscriptViewState,
 }
 
@@ -36,6 +37,7 @@ impl TranscriptController {
             latest_session_id: 0,
             active_session_elapsed: Duration::ZERO,
             session_total_nudges: 0,
+            on_break: false,
             view_state: load_latest_transcript_state(cfg),
         }
     }
@@ -56,6 +58,7 @@ impl TranscriptController {
     pub fn on_revision_started(&mut self, cfg: &TranscriptionConfig, preset: Preset) {
         self.active_session_elapsed = Duration::ZERO;
         self.session_total_nudges = 0;
+        self.on_break = false;
         self.segmenter.reset();
         self.begin_session(cfg, preset);
     }
@@ -103,6 +106,27 @@ impl TranscriptController {
         }
     }
 
+    pub fn on_break_started(
+        &mut self,
+        cfg: &TranscriptionConfig,
+        kind: BreakKind,
+        duration: Duration,
+    ) {
+        self.flush_pending_segment(cfg);
+        self.on_break = true;
+        if let Some(session_id) = self.active_session_id {
+            if cfg.is_ready() {
+                let marker = format_break_marker(kind, duration);
+                self.transcriber.append_break_marker(session_id, marker);
+            }
+        }
+    }
+
+    pub fn on_break_ended(&mut self) {
+        self.on_break = false;
+        self.segmenter.reset();
+    }
+
     pub fn finish_session(&mut self, cfg: &TranscriptionConfig) {
         self.flush_pending_segment(cfg);
         if let Some(session_id) = self.active_session_id.take() {
@@ -112,6 +136,7 @@ impl TranscriptController {
                 self.session_total_nudges,
             );
         }
+        self.on_break = false;
         self.segmenter.reset();
     }
 
@@ -145,6 +170,10 @@ impl TranscriptController {
         cfg: &TranscriptionConfig,
     ) {
         self.active_session_elapsed += dt;
+
+        if self.on_break {
+            return;
+        }
 
         if let Some(session_id) = self.active_session_id {
             if cfg.is_ready() {
@@ -188,6 +217,12 @@ impl TranscriptController {
 
         match event {
             TranscriptEvent::SegmentTranscribed {
+                path,
+                segment_count,
+                full_markdown,
+                ..
+            }
+            | TranscriptEvent::MarkerAppended {
                 path,
                 segment_count,
                 full_markdown,
@@ -432,5 +467,121 @@ mod tests {
             format_file_title(&path, Some(3)),
             "2026-12-27_13-00-00.md (3 segments)"
         );
+    }
+
+    #[test]
+    fn rest_break_flushes_pending_suppresses_audio_inserts_marker_and_resumes_single_file() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Instant;
+
+        use rushknow_core::config::BreakKind;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock stt");
+        let addr = listener.local_addr().expect("addr");
+        let requests_seen = Arc::new(AtomicUsize::new(0));
+        let requests_seen_srv = Arc::clone(&requests_seen);
+        let server = thread::spawn(move || {
+            for text in ["Bloc un.", "Bloc deux."] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                requests_seen_srv.fetch_add(1, Ordering::AcqRel);
+                let body = format!(r#"{{"text":"{text}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write");
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "rushknow-controller-break-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = TranscriptionConfig {
+            enabled: true,
+            api_base_url: format!("http://{addr}/v1"),
+            model: "test-model".to_string(),
+            output_dir: Some(dir.display().to_string()),
+            ..Default::default()
+        };
+
+        let mut controller = TranscriptController::new(&cfg);
+        controller.on_revision_started(&cfg, Preset::Normal);
+
+        // Speak long enough to exceed min_speech_ms (350ms), without trailing end silence.
+        let chunk = vec![0.2f32; 8_000]; // 500ms at 16kHz
+        controller.on_audio_tick(Duration::from_millis(500), &chunk, VadSignal::Speech, &cfg);
+        assert_eq!(requests_seen.load(Ordering::Acquire), 0);
+
+        // Entering a short break must flush the pending segment and queue the break marker.
+        controller.on_break_started(&cfg, BreakKind::Short, Duration::from_secs(5 * 60));
+
+        // Feed multiple seconds of speech and silence during the Rest Break: zero segments emitted.
+        for _ in 0..4 {
+            controller.on_audio_tick(Duration::from_millis(500), &chunk, VadSignal::Speech, &cfg);
+        }
+        for _ in 0..4 {
+            controller.on_audio_tick(
+                Duration::from_millis(500),
+                &vec![0.0; 8_000],
+                VadSignal::Silence,
+                &cfg,
+            );
+        }
+
+        // Wait for the flushed first segment and marker to land in the transcript file.
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(5) {
+            controller.drain_events(&cfg);
+            if controller.view_state().content.contains("Pause courte (05:00)") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(requests_seen.load(Ordering::Acquire), 1);
+        assert!(controller.view_state().content.contains("Bloc un."));
+        assert!(controller.view_state().content.contains("Pause courte (05:00)"));
+
+        // Resume next Focus Block and also record a long break marker check on the same file.
+        controller.on_break_ended();
+        controller.on_audio_tick(Duration::from_millis(500), &chunk, VadSignal::Speech, &cfg);
+        controller.on_break_started(&cfg, BreakKind::Long, Duration::from_secs(15 * 60));
+
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(5) {
+            controller.drain_events(&cfg);
+            if controller.view_state().content.contains("Pause longue (15:00)") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        controller.shutdown(&cfg);
+        server.join().expect("server");
+
+        assert_eq!(requests_seen.load(Ordering::Acquire), 2);
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(entries.len(), 1, "expected a single continuous transcript file");
+
+        let content = fs::read_to_string(&entries[0]).expect("read transcript");
+        let b1 = content.find("Bloc un.").expect("block 1");
+        let m1 = content.find("Pause courte (05:00)").expect("short marker");
+        let b2 = content.find("Bloc deux.").expect("block 2");
+        let m2 = content.find("Pause longue (15:00)").expect("long marker");
+        assert!(b1 < m1 && m1 < b2 && b2 < m2);
+        assert!(content.contains("* Segments : 2"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
