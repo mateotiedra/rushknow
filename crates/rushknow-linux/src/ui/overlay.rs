@@ -14,9 +14,7 @@ use rushknow_core::config::{OverlayEdge, OverlayPosition};
 use rushknow_core::session::SessionState;
 
 use super::{
-    apply_break_suggestion_class, apply_momentum_class, apply_pre_alert_class,
-    apply_session_state_class, format_focus_block_progress, format_thinking_countdown,
-    momentum_css_class, overlay_break_action, overlay_snooze_visible, session_ui_state,
+    apply_session_state_class, overlay_break_action, overlay_snooze_visible, session_ui_state,
     SessionUiSnapshot,
 };
 
@@ -116,7 +114,6 @@ pub struct OverlayWindow {
     window: ApplicationWindow,
     container: GtkBox,
     state_label: Label,
-    block_label: Label,
     toggle_btn: Button,
     break_btn: Button,
     snooze_btn: Button,
@@ -210,11 +207,6 @@ impl OverlayWindow {
         let state_label = Label::new(Some("Prêt"));
         state_label.add_css_class("rushknow-state-label");
         content_box.append(&state_label);
-
-        let block_label = Label::new(None);
-        block_label.add_css_class("rushknow-block-label");
-        block_label.set_visible(false);
-        content_box.append(&block_label);
 
         let toggle_btn = Button::with_label("▶");
         toggle_btn.add_css_class("rushknow-btn");
@@ -376,7 +368,6 @@ impl OverlayWindow {
             window,
             container,
             state_label,
-            block_label,
             toggle_btn,
             break_btn,
             snooze_btn,
@@ -386,44 +377,8 @@ impl OverlayWindow {
     pub fn update(&self, snapshot: &SessionUiSnapshot) {
         let meta = session_ui_state(snapshot.state);
         apply_session_state_class(&self.container, meta.css_class);
-        apply_pre_alert_class(&self.container, snapshot.is_pre_alert);
-        apply_break_suggestion_class(&self.container, snapshot.break_suggestion);
-        apply_momentum_class(
-            &self.container,
-            momentum_css_class(
-                snapshot.state,
-                snapshot.burst_momentum,
-                snapshot.in_speech_burst,
-            ),
-        );
-        if snapshot.state == SessionState::Thinking {
-            if let Some(remaining) = snapshot.thinking_remaining {
-                self.state_label
-                    .set_text(&format_thinking_countdown(remaining));
-            } else {
-                self.state_label.set_text(meta.label);
-            }
-        } else if snapshot.state == SessionState::OnBreak {
-            if let Some(remaining) = snapshot.break_remaining {
-                self.state_label
-                    .set_text(&format_thinking_countdown(remaining));
-            } else {
-                self.state_label.set_text(meta.label);
-            }
-        } else {
-            self.state_label.set_text(meta.label);
-        }
-
-        if snapshot.focus_enabled && snapshot.focus_block_number > 0 && snapshot.state != SessionState::Idle {
-            self.block_label.set_text(&format_focus_block_progress(
-                snapshot.focus_block_number,
-                snapshot.focus_block_elapsed,
-                snapshot.focus_block_target,
-            ));
-            self.block_label.set_visible(true);
-        } else {
-            self.block_label.set_visible(false);
-        }
+        self.state_label
+            .set_text(overlay_state_label(snapshot.state));
 
         if let Some((icon, tooltip)) = overlay_break_action(
             snapshot.focus_enabled,
@@ -449,6 +404,19 @@ impl OverlayWindow {
 
     pub fn close(&self) {
         self.window.close();
+    }
+}
+
+/// Static label shown on the side overlay. Groups live active states under
+/// `"Actif"` so the text never flickers while speaking or during silence.
+fn overlay_state_label(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Idle => "Prêt",
+        SessionState::Listening | SessionState::Speaking | SessionState::Nudging => "Actif",
+        SessionState::Thinking => "Réflexion",
+        SessionState::Paused => "En pause",
+        SessionState::OnBreak => "Repos",
+        SessionState::AwaitingResume => "Reprise",
     }
 }
 
@@ -620,6 +588,21 @@ fn screen_xy_to_position(x: f64, y: f64, w: f64, h: f64) -> OverlayPosition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_state_label_stays_static_during_speech_and_silence() {
+        assert_eq!(overlay_state_label(SessionState::Idle), "Prêt");
+        assert_eq!(overlay_state_label(SessionState::Listening), "Actif");
+        assert_eq!(overlay_state_label(SessionState::Speaking), "Actif");
+        assert_eq!(overlay_state_label(SessionState::Nudging), "Actif");
+        assert_eq!(overlay_state_label(SessionState::Thinking), "Réflexion");
+        assert_eq!(overlay_state_label(SessionState::Paused), "En pause");
+        assert_eq!(overlay_state_label(SessionState::OnBreak), "Repos");
+        assert_eq!(
+            overlay_state_label(SessionState::AwaitingResume),
+            "Reprise"
+        );
+    }
 
     #[test]
     fn snap_to_nearest_edge_normalized_quadrants() {

@@ -14,78 +14,12 @@ window.rushknow-overlay-window.background {
     font-family: "Inter", "Cantarell", "Noto Sans", sans-serif;
     box-shadow: none;
     opacity: 0.45;
-    transition: opacity 180ms ease, border-color 180ms ease, background-color 180ms ease;
+    transition: opacity 180ms ease;
 }
 
 .rushknow-overlay:hover,
-.rushknow-overlay.is-hovered,
-.rushknow-overlay.is-pre-alert,
-.rushknow-overlay.is-break-suggested,
-.rushknow-overlay.state-nudging {
+.rushknow-overlay.is-hovered {
     opacity: 1.0;
-}
-
-.rushknow-overlay.is-break-pending {
-    border-color: rgba(125, 207, 255, 0.55);
-}
-
-.rushknow-overlay.is-break-suggested {
-    border-color: rgba(125, 207, 255, 0.9);
-    box-shadow: 0 0 10px rgba(125, 207, 255, 0.28);
-}
-
-.rushknow-overlay.is-pre-alert {
-    opacity: 0.9;
-    border-color: rgba(251, 191, 36, 0.85);
-    box-shadow: 0 0 10px rgba(251, 191, 36, 0.28);
-}
-
-.rushknow-overlay.state-idle {
-    border-color: rgba(148, 163, 184, 0.25);
-}
-
-.rushknow-overlay.state-listening {
-    border-color: rgba(122, 162, 247, 0.45);
-}
-
-.rushknow-overlay.state-speaking {
-    border-color: rgba(74, 222, 128, 0.65);
-}
-
-.rushknow-overlay.state-speaking.momentum-warming {
-    border-color: rgba(163, 230, 53, 0.55);
-}
-
-.rushknow-overlay.state-speaking.momentum-building {
-    border-color: rgba(74, 222, 128, 0.75);
-}
-
-.rushknow-overlay.state-speaking.momentum-surge {
-    opacity: 0.85;
-    border-color: rgba(34, 197, 94, 0.95);
-    box-shadow: 0 0 10px rgba(34, 197, 94, 0.35);
-}
-
-.rushknow-overlay.state-thinking {
-    opacity: 0.72;
-    border-color: rgba(187, 154, 247, 0.75);
-}
-
-.rushknow-overlay.state-nudging {
-    background-color: rgba(45, 20, 28, 0.92);
-    border-color: rgba(247, 118, 142, 0.9);
-}
-
-.rushknow-overlay.state-paused {
-    border-color: rgba(224, 175, 104, 0.5);
-}
-
-.rushknow-overlay.state-on-break {
-    border-color: rgba(125, 207, 255, 0.75);
-}
-
-.rushknow-overlay.state-awaiting-resume {
-    border-color: rgba(115, 218, 202, 0.85);
 }
 
 .rushknow-overlay-header {
@@ -148,43 +82,43 @@ window.rushknow-drag-canvas.background {
     transition: background-color 180ms ease;
 }
 
-.state-listening .rushknow-state-dot {
+.rushknow-session-card.state-listening .rushknow-state-dot {
     background-color: #7aa2f7;
 }
 
-.state-speaking .rushknow-state-dot {
+.rushknow-session-card.state-speaking .rushknow-state-dot {
     background-color: #4ade80;
 }
 
-.state-speaking.momentum-warming .rushknow-state-dot {
+.rushknow-session-card.state-speaking.momentum-warming .rushknow-state-dot {
     background-color: #a3e635;
 }
 
-.state-speaking.momentum-building .rushknow-state-dot {
+.rushknow-session-card.state-speaking.momentum-building .rushknow-state-dot {
     background-color: #4ade80;
 }
 
-.state-speaking.momentum-surge .rushknow-state-dot {
+.rushknow-session-card.state-speaking.momentum-surge .rushknow-state-dot {
     background-color: #22c55e;
 }
 
-.state-thinking .rushknow-state-dot {
+.rushknow-session-card.state-thinking .rushknow-state-dot {
     background-color: #bb9af7;
 }
 
-.state-nudging .rushknow-state-dot {
+.rushknow-session-card.state-nudging .rushknow-state-dot {
     background-color: #f7768e;
 }
 
-.state-paused .rushknow-state-dot {
+.rushknow-session-card.state-paused .rushknow-state-dot {
     background-color: #e0af68;
 }
 
-.state-on-break .rushknow-state-dot {
+.rushknow-session-card.state-on-break .rushknow-state-dot {
     background-color: #7dcfff;
 }
 
-.state-awaiting-resume .rushknow-state-dot {
+.rushknow-session-card.state-awaiting-resume .rushknow-state-dot {
     background-color: #73daca;
 }
 
@@ -193,11 +127,6 @@ window.rushknow-drag-canvas.background {
     font-weight: 600;
     letter-spacing: 0.02em;
     color: #e6e9f2;
-}
-
-.rushknow-block-label {
-    font-size: 10px;
-    color: rgba(230, 233, 242, 0.72);
 }
 
 .rushknow-budget trough {

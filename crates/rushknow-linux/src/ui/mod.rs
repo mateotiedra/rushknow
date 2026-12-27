@@ -10,8 +10,6 @@ use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, STYLE_PROVIDER_PRIO
 use rushknow_core::config::{BreakKind, DriftSensitivity, FocusConfig, FocusMode};
 use rushknow_core::session::{BreakSuggestionReason, BreakSuggestionState, SessionState};
 
-const BREAK_SUGGESTION_CLASSES: [&str; 2] = ["is-break-pending", "is-break-suggested"];
-
 const SESSION_STATE_CLASSES: [&str; 8] = [
     "state-idle",
     "state-listening",
@@ -177,13 +175,6 @@ pub fn session_ui_state(state: SessionState) -> SessionUiState {
     }
 }
 
-/// Formats Focus Block progress concisely for the overlay (e.g. `B1 12/30m`).
-pub fn format_focus_block_progress(block_number: u32, elapsed: Duration, target: Duration) -> String {
-    let elapsed_mins = elapsed.as_secs() / 60;
-    let target_mins = (target.as_secs() / 60).max(1);
-    format!("B{block_number} {elapsed_mins}/{target_mins}m")
-}
-
 /// Contextual label/tooltip for the overlay break control.
 pub fn overlay_break_action(
     focus_enabled: bool,
@@ -215,30 +206,6 @@ pub fn overlay_snooze_visible(suggestion: BreakSuggestionState) -> bool {
         suggestion,
         BreakSuggestionState::Pending | BreakSuggestionState::Active
     )
-}
-
-/// Maps Break Suggestion state to a CSS class for the Overlay.
-pub fn break_suggestion_css_class(suggestion: BreakSuggestionState) -> Option<&'static str> {
-    match suggestion {
-        BreakSuggestionState::None => None,
-        BreakSuggestionState::Pending => Some("is-break-pending"),
-        BreakSuggestionState::Active => Some("is-break-suggested"),
-    }
-}
-
-/// Applies the Break Suggestion CSS class idempotently.
-pub fn apply_break_suggestion_class(widget: &impl WidgetExt, suggestion: BreakSuggestionState) {
-    let target = break_suggestion_css_class(suggestion);
-    for class in BREAK_SUGGESTION_CLASSES {
-        if target != Some(class) && widget.has_css_class(class) {
-            widget.remove_css_class(class);
-        }
-    }
-    if let Some(class) = target {
-        if !widget.has_css_class(class) {
-            widget.add_css_class(class);
-        }
-    }
 }
 
 /// Visibility state of adaptive Focus Block and Rest Break settings controls.
@@ -307,16 +274,6 @@ pub fn apply_pre_alert_class(widget: &impl WidgetExt, active: bool) {
         }
     } else if widget.has_css_class("is-pre-alert") {
         widget.remove_css_class("is-pre-alert");
-    }
-}
-
-/// Formats a remaining thinking window duration concisely for the overlay.
-pub fn format_thinking_countdown(remaining: Duration) -> String {
-    let secs = remaining.as_secs_f64().ceil() as u64;
-    if secs >= 60 {
-        format!("{}m{:02}", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
     }
 }
 
@@ -514,14 +471,6 @@ mod tests {
         assert_eq!(active.focus_block_number, 1);
         assert_eq!(active.focus_block_elapsed, Duration::from_secs(12 * 60));
         assert_eq!(
-            format_focus_block_progress(
-                active.focus_block_number,
-                active.focus_block_elapsed,
-                active.focus_block_target,
-            ),
-            "B1 12/30m"
-        );
-        assert_eq!(
             overlay_break_action(true, SessionState::Speaking, BreakSuggestionState::None),
             Some(("☕", "Prendre une pause"))
         );
@@ -530,10 +479,6 @@ mod tests {
         session.tick(Duration::from_secs(38 * 60), rushknow_core::VadSignal::Speech);
         let pending = SessionUiSnapshot::from_session(&session);
         assert_eq!(pending.break_suggestion, BreakSuggestionState::Pending);
-        assert_eq!(
-            break_suggestion_css_class(pending.break_suggestion),
-            Some("is-break-pending")
-        );
         assert!(overlay_snooze_visible(pending.break_suggestion));
         assert_eq!(
             overlay_break_action(true, pending.state, pending.break_suggestion),
@@ -544,10 +489,6 @@ mod tests {
         session.tick(Duration::from_secs(2), rushknow_core::VadSignal::Silence);
         let suggested = SessionUiSnapshot::from_session(&session);
         assert_eq!(suggested.break_suggestion, BreakSuggestionState::Active);
-        assert_eq!(
-            break_suggestion_css_class(suggested.break_suggestion),
-            Some("is-break-suggested")
-        );
         assert!(overlay_snooze_visible(suggested.break_suggestion));
         assert_eq!(
             overlay_break_action(true, suggested.state, suggested.break_suggestion),
@@ -602,15 +543,6 @@ mod tests {
             momentum_css_class(SessionState::Speaking, 1.0, true),
             Some("momentum-surge")
         );
-    }
-
-    #[test]
-    fn formats_thinking_countdown_compactly() {
-        assert_eq!(format_thinking_countdown(Duration::from_secs(0)), "0s");
-        assert_eq!(format_thinking_countdown(Duration::from_millis(4200)), "5s");
-        assert_eq!(format_thinking_countdown(Duration::from_secs(45)), "45s");
-        assert_eq!(format_thinking_countdown(Duration::from_secs(60)), "1m00");
-        assert_eq!(format_thinking_countdown(Duration::from_secs(75)), "1m15");
     }
 
     #[test]
