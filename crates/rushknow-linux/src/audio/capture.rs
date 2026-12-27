@@ -1,7 +1,11 @@
 use std::collections::VecDeque;
-use std::path::Path;
-use std::process::Command;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Sample, SampleFormat, Stream, StreamConfig};
@@ -17,9 +21,52 @@ const ECHO_CANCEL_MODULE_PATHS: &[&str] = &[
     "/usr/lib/pipewire-0.3/libpipewire-module-echo-cancel.so",
 ];
 
+const AEC_SOURCE_NODE_NAME: &str = "rushknow-aec-source";
+const AEC_POLL_TIMEOUT: Duration = Duration::from_millis(1500);
+const AEC_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 const AEC_SETUP_HINT: &str = "Pour activer l'annulation d'écho PipeWire, créez \
 ~/.config/pipewire/pipewire.conf.d/echo-cancel.conf avec libpipewire-module-echo-cancel \
 puis lancez : systemctl --user restart pipewire";
+
+const PIPEWIRE_AEC_CONFIG: &str = r#"context.properties = {
+    log.level = 0
+}
+
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+    aec.*           = aec/libspa-aec-webrtc
+}
+
+context.modules = [
+    { name = libpipewire-module-rt
+        flags = [ ifexists nofail ]
+    }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-echo-cancel
+        args = {
+            library.name = aec/libspa-aec-webrtc
+            monitor.mode = true
+            capture.props = {
+                node.name    = "rushknow-aec-capture"
+                node.passive = true
+            }
+            source.props = {
+                node.name        = "rushknow-aec-source"
+                node.description = "Rushknow Echo-Cancelled Mic"
+                media.class      = Audio/Source
+            }
+            playback.props = {
+                node.name    = "rushknow-aec-monitor"
+                node.passive = true
+            }
+        }
+    }
+]
+"#;
 
 /// Status of PipeWire's native echo cancellation module on this system.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +111,73 @@ pub struct MicInfo {
     pub channels: u16,
 }
 
+/// Guard owning a temporary PipeWire echo-cancel client process and its config file.
+struct ManagedAecProcess {
+    child: Child,
+    config_path: PathBuf,
+}
+
+impl ManagedAecProcess {
+    fn spawn() -> Result<Self, String> {
+        let config_path = aec_runtime_config_path();
+        fs::write(&config_path, PIPEWIRE_AEC_CONFIG).map_err(|err| {
+            format!(
+                "Impossible d'écrire la configuration PipeWire AEC ({}) : {err}",
+                config_path.display()
+            )
+        })?;
+
+        let child = Command::new("pipewire")
+            .arg("-c")
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                let _ = fs::remove_file(&config_path);
+                format!("Impossible de démarrer pipewire echo-cancel : {err}")
+            })?;
+
+        Ok(Self { child, config_path })
+    }
+}
+
+impl Drop for ManagedAecProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.config_path);
+    }
+}
+
+fn aec_runtime_config_path() -> PathBuf {
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let dir = PathBuf::from(runtime_dir);
+        if dir.is_dir() {
+            return dir.join("rushknow-aec.conf");
+        }
+    }
+    std::env::temp_dir().join(format!("rushknow-aec-{}.conf", std::process::id()))
+}
+
+fn is_echo_cancel_module_present() -> bool {
+    ECHO_CANCEL_MODULE_PATHS
+        .iter()
+        .any(|path| Path::new(path).exists())
+}
+
+fn command_exists(program: &str) -> bool {
+    Command::new("which")
+        .arg(program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 /// Returns true if a device/source name looks like a PipeWire/Pulse echo-cancelled mic.
 pub fn is_aec_source_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -76,18 +190,11 @@ pub fn is_aec_source_name(name: &str) -> bool {
 
 /// Inspects PipeWire/PulseAudio sources to report whether native AEC is active.
 pub fn detect_pipewire_aec_status() -> AecStatus {
-    if let Some(source_name) = find_aec_source_via_pactl() {
-        return AecStatus::Active { source_name };
-    }
-    if let Some(source_name) = find_aec_source_via_pw_cli() {
+    if let Some(source_name) = find_active_aec_source() {
         return AecStatus::Active { source_name };
     }
 
-    let module_present = ECHO_CANCEL_MODULE_PATHS
-        .iter()
-        .any(|path| Path::new(path).exists());
-
-    if module_present {
+    if is_echo_cancel_module_present() {
         AecStatus::AvailableNotLoaded {
             setup_hint: AEC_SETUP_HINT.to_string(),
         }
@@ -97,6 +204,23 @@ pub fn detect_pipewire_aec_status() -> AecStatus {
 Installez pipewire-audio ou activez l'annulation d'écho système."
                 .to_string(),
         }
+    }
+}
+
+fn find_active_aec_source() -> Option<String> {
+    find_aec_source_via_pactl().or_else(find_aec_source_via_pw_cli)
+}
+
+fn wait_for_aec_source(timeout: Duration) -> Option<String> {
+    let start = Instant::now();
+    loop {
+        if let Some(source) = find_active_aec_source() {
+            return Some(source);
+        }
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        thread::sleep(AEC_POLL_INTERVAL);
     }
 }
 
@@ -186,60 +310,102 @@ impl LinearResampler {
     }
 }
 
+enum CaptureBackend {
+    PwRecord {
+        child: Child,
+        reader: Option<JoinHandle<()>>,
+    },
+    Cpal {
+        _stream: Stream,
+    },
+}
+
+impl Drop for CaptureBackend {
+    fn drop(&mut self) {
+        if let Self::PwRecord { child, reader } = self {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(handle) = reader.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 /// Live microphone capture stream feeding 16 kHz mono `f32` samples into a shared buffer.
 pub struct MicCapture {
-    _stream: Stream,
+    // Declared before `_aec_process` so `pw-record` stops before the managed AEC node exits.
+    _backend: CaptureBackend,
+    _aec_process: Option<ManagedAecProcess>,
     mic_info: MicInfo,
     aec_status: AecStatus,
     sample_buffer: Arc<Mutex<VecDeque<f32>>>,
 }
 
 impl MicCapture {
-    /// Opens the preferred microphone (PipeWire AEC source if available, else default input)
-    /// and starts capturing 16 kHz mono PCM samples into a shared queue.
+    /// Opens the preferred microphone (PipeWire AEC source if available or auto-launched,
+    /// else default `cpal` input) and starts capturing 16 kHz mono PCM samples.
     pub fn start() -> Result<Self, String> {
-        let aec_status = detect_pipewire_aec_status();
-        let host = cpal::default_host();
+        let mut aec_status = detect_pipewire_aec_status();
+        let mut managed_aec = None;
 
-        let (device, name, is_aec) = select_input_device(&host)?;
-        let default_config = device
-            .default_input_config()
-            .map_err(|err| format!("Impossible de lire la configuration du micro : {err}"))?;
-
-        let sample_rate = default_config.sample_rate().0;
-        let channels = default_config.channels();
-        let sample_format = default_config.sample_format();
-        let config: StreamConfig = default_config.into();
-
-        let sample_buffer = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_SAMPLES)));
-        let buffer_clone = Arc::clone(&sample_buffer);
-
-        let err_fn = |err| {
-            eprintln!("[rushknow-audio] erreur de capture micro : {err}");
-        };
-
-        let stream = match sample_format {
-            SampleFormat::F32 => build_input_stream::<f32>(&device, &config, buffer_clone, err_fn),
-            SampleFormat::I16 => build_input_stream::<i16>(&device, &config, buffer_clone, err_fn),
-            SampleFormat::U16 => build_input_stream::<u16>(&device, &config, buffer_clone, err_fn),
-            other => {
-                return Err(format!("Format audio micro non pris en charge : {other:?}"));
+        if !aec_status.is_active()
+            && is_echo_cancel_module_present()
+            && command_exists("pipewire")
+        {
+            match ManagedAecProcess::spawn() {
+                Ok(proc_guard) => {
+                    if let Some(source_name) = wait_for_aec_source(AEC_POLL_TIMEOUT) {
+                        aec_status = AecStatus::Active { source_name };
+                        managed_aec = Some(proc_guard);
+                    } else if find_active_aec_source().is_some() {
+                        aec_status = AecStatus::Active {
+                            source_name: AEC_SOURCE_NODE_NAME.to_string(),
+                        };
+                        managed_aec = Some(proc_guard);
+                    } else {
+                        eprintln!(
+                            "[rushknow-audio] noeud PipeWire AEC non détecté après démarrage, repli sur le micro standard"
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[rushknow-audio] {err}");
+                }
             }
         }
-        .map_err(|err| format!("Impossible de démarrer le flux micro : {err}"))?;
 
-        stream
-            .play()
-            .map_err(|err| format!("Impossible d'activer la capture micro : {err}"))?;
+        let sample_buffer = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_SAMPLES)));
 
+        if let AecStatus::Active { ref source_name } = aec_status {
+            if command_exists("pw-record") {
+                match start_pw_record(source_name, Arc::clone(&sample_buffer)) {
+                    Ok(backend) => {
+                        return Ok(Self {
+                            _backend: backend,
+                            _aec_process: managed_aec,
+                            mic_info: MicInfo {
+                                name: source_name.clone(),
+                                is_aec: true,
+                                sample_rate: SAMPLE_RATE_HZ,
+                                channels: 1,
+                            },
+                            aec_status,
+                            sample_buffer,
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!("[rushknow-audio] pw-record indisponible ({err}), repli sur cpal");
+                    }
+                }
+            }
+        }
+
+        let (stream, mic_info) = start_cpal_capture(Arc::clone(&sample_buffer))?;
         Ok(Self {
-            _stream: stream,
-            mic_info: MicInfo {
-                name,
-                is_aec,
-                sample_rate,
-                channels,
-            },
+            _backend: CaptureBackend::Cpal { _stream: stream },
+            _aec_process: managed_aec,
+            mic_info,
             aec_status,
             sample_buffer,
         })
@@ -256,6 +422,124 @@ impl MicCapture {
     pub fn sample_buffer(&self) -> Arc<Mutex<VecDeque<f32>>> {
         Arc::clone(&self.sample_buffer)
     }
+}
+
+fn push_samples_bounded(buffer: &Arc<Mutex<VecDeque<f32>>>, samples: &[f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    if let Ok(mut buf) = buffer.lock() {
+        let overflow = (buf.len() + samples.len()).saturating_sub(MAX_BUFFERED_SAMPLES);
+        let to_drop = overflow.min(buf.len());
+        if to_drop > 0 {
+            buf.drain(..to_drop);
+        }
+        buf.extend(samples.iter().copied());
+    }
+}
+
+fn start_pw_record(
+    source_name: &str,
+    sample_buffer: Arc<Mutex<VecDeque<f32>>>,
+) -> Result<CaptureBackend, String> {
+    let mut child = Command::new("pw-record")
+        .arg("--raw")
+        .arg(format!("--target={source_name}"))
+        .arg(format!("--rate={SAMPLE_RATE_HZ}"))
+        .arg("--channels=1")
+        .arg("--format=f32")
+        .arg("--latency=20ms")
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("Impossible de lancer pw-record : {err}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Sortie stdout de pw-record indisponible".to_string())?;
+
+    let reader = thread::Builder::new()
+        .name("rushknow-pw-record".to_string())
+        .spawn(move || {
+            let mut raw = [0u8; 4 * 256];
+            let mut carry = Vec::with_capacity(4);
+            let mut samples = Vec::with_capacity(256);
+
+            loop {
+                let read = match stdout.read(&mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+
+                let mut combined = Vec::with_capacity(carry.len() + read);
+                combined.extend_from_slice(&carry);
+                combined.extend_from_slice(&raw[..read]);
+                carry.clear();
+
+                let usable = (combined.len() / 4) * 4;
+                samples.clear();
+                for chunk in combined[..usable].chunks_exact(4) {
+                    let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    samples.push(sample.clamp(-1.0, 1.0));
+                }
+                if usable < combined.len() {
+                    carry.extend_from_slice(&combined[usable..]);
+                }
+
+                push_samples_bounded(&sample_buffer, &samples);
+            }
+        })
+        .map_err(|err| format!("Impossible de créer le thread de lecture pw-record : {err}"))?;
+
+    Ok(CaptureBackend::PwRecord {
+        child,
+        reader: Some(reader),
+    })
+}
+
+fn start_cpal_capture(sample_buffer: Arc<Mutex<VecDeque<f32>>>) -> Result<(Stream, MicInfo), String> {
+    let host = cpal::default_host();
+
+    let (device, name, is_aec) = select_input_device(&host)?;
+    let default_config = device
+        .default_input_config()
+        .map_err(|err| format!("Impossible de lire la configuration du micro : {err}"))?;
+
+    let sample_rate = default_config.sample_rate().0;
+    let channels = default_config.channels();
+    let sample_format = default_config.sample_format();
+    let config: StreamConfig = default_config.into();
+
+    let err_fn = |err| {
+        eprintln!("[rushknow-audio] erreur de capture micro : {err}");
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => build_input_stream::<f32>(&device, &config, sample_buffer, err_fn),
+        SampleFormat::I16 => build_input_stream::<i16>(&device, &config, sample_buffer, err_fn),
+        SampleFormat::U16 => build_input_stream::<u16>(&device, &config, sample_buffer, err_fn),
+        other => {
+            return Err(format!("Format audio micro non pris en charge : {other:?}"));
+        }
+    }
+    .map_err(|err| format!("Impossible de démarrer le flux micro : {err}"))?;
+
+    stream
+        .play()
+        .map_err(|err| format!("Impossible d'activer la capture micro : {err}"))?;
+
+    Ok((
+        stream,
+        MicInfo {
+            name,
+            is_aec,
+            sample_rate,
+            channels,
+        },
+    ))
 }
 
 fn select_input_device(host: &cpal::Host) -> Result<(Device, String, bool), String> {
@@ -307,18 +591,7 @@ where
                 let mono = (sum / frame.len().max(1) as f32).clamp(-1.0, 1.0);
                 resampler.push(mono, &mut scratch);
             }
-
-            if scratch.is_empty() {
-                return;
-            }
-            if let Ok(mut buf) = sample_buffer.lock() {
-                let overflow = (buf.len() + scratch.len()).saturating_sub(MAX_BUFFERED_SAMPLES);
-                let to_drop = overflow.min(buf.len());
-                if to_drop > 0 {
-                    buf.drain(..to_drop);
-                }
-                buf.extend(scratch.iter().copied());
-            }
+            push_samples_bounded(&sample_buffer, &scratch);
         },
         err_fn,
         None,
@@ -332,6 +605,7 @@ mod tests {
     #[test]
     fn detects_aec_source_names_and_ignores_monitors() {
         assert!(is_aec_source_name("echo-cancel-source"));
+        assert!(is_aec_source_name("rushknow-aec-source"));
         assert!(is_aec_source_name("alsa_input.pipewire_echo_cancel"));
         assert!(is_aec_source_name("Rushknow_AEC_Mic"));
         assert!(!is_aec_source_name("echo-cancel-sink.monitor"));
@@ -366,5 +640,42 @@ mod tests {
         // ~160 samples expected (+/- 1 for boundary interpolation).
         assert!((158..=161).contains(&out.len()), "got {} samples", out.len());
         assert!(out.iter().all(|&s| (s - 0.25).abs() < 1e-4));
+    }
+
+    #[test]
+    #[ignore = "live PipeWire AEC smoke test; run with --ignored"]
+    fn live_pipewire_aec_capture_starts_reads_and_cleans_up() {
+        let capture = MicCapture::start().expect("MicCapture::start failed");
+        assert!(
+            capture.aec_status().is_active(),
+            "expected active AEC, got {:?}",
+            capture.aec_status()
+        );
+        assert!(
+            capture.mic_info().is_aec,
+            "expected AEC mic, got {:?}",
+            capture.mic_info()
+        );
+        assert_eq!(capture.mic_info().sample_rate, SAMPLE_RATE_HZ);
+        assert_eq!(capture.mic_info().channels, 1);
+
+        let buf = capture.sample_buffer();
+        let start = Instant::now();
+        let mut sample_count = 0usize;
+        while start.elapsed() < Duration::from_secs(2) {
+            if let Ok(q) = buf.lock() {
+                sample_count = q.len();
+                if sample_count > 0 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(sample_count > 0, "expected samples from pw-record");
+        drop(capture);
+
+        // Give PipeWire a brief moment to unregister the node.
+        thread::sleep(Duration::from_millis(150));
+        assert!(!aec_runtime_config_path().exists(), "temp config was not removed");
     }
 }

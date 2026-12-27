@@ -1,11 +1,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gtk4::gdk::Display;
+use gtk4::cairo;
+use gtk4::gdk::{Cursor, Display};
+use gtk4::graphene::Point;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, GestureDrag, Label, Orientation,
-    ProgressBar,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, Fixed, GestureDrag, Label,
+    Orientation, ProgressBar, Window,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use rushknow_core::config::{OverlayEdge, OverlayPosition};
@@ -15,12 +17,89 @@ const EDGE_MARGIN: i32 = 12;
 const FALLBACK_SCREEN_W: f64 = 1920.0;
 const FALLBACK_SCREEN_H: f64 = 1080.0;
 
+// Approximate rendered pill dimensions used for edge alignment and preview sizing
+// before a widget has been allocated in a given orientation.
+const VERTICAL_PILL_W: f64 = 68.0;
+const VERTICAL_PILL_H: f64 = 280.0;
+const HORIZONTAL_PILL_W: f64 = 320.0;
+const HORIZONTAL_PILL_H: f64 = 52.0;
+
 #[derive(Clone)]
 pub struct OverlayCallbacks {
     pub on_toggle: Rc<dyn Fn()>,
     pub on_stop: Rc<dyn Fn()>,
     pub on_settings: Rc<dyn Fn()>,
     pub on_position_changed: Rc<dyn Fn(OverlayPosition)>,
+}
+
+struct DragPreview {
+    window: Window,
+    fixed: Fixed,
+    pill: GtkBox,
+}
+
+impl DragPreview {
+    fn new(app: &Application, pos: OverlayPosition, screen_w: f64, screen_h: f64) -> Self {
+        let window = Window::builder()
+            .application(app)
+            .decorated(false)
+            .resizable(false)
+            .focusable(false)
+            .build();
+        window.add_css_class("rushknow-drag-canvas");
+
+        window.init_layer_shell();
+        window.set_namespace(Some("rushknow-drag-preview"));
+        window.set_layer(Layer::Overlay);
+        window.set_keyboard_mode(KeyboardMode::None);
+        window.set_exclusive_zone(-1);
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            window.set_anchor(edge, true);
+            window.set_margin(edge, 0);
+        }
+
+        // Empty input region so the preview overlay never steals pointer events
+        // or interrupts Wayland's implicit pointer grab on the real overlay handle.
+        window.connect_realize(|win| {
+            if let Some(surface) = win.surface() {
+                surface.set_input_region(&cairo::Region::create());
+            }
+        });
+
+        let fixed = Fixed::new();
+        let pill = GtkBox::new(Orientation::Horizontal, 0);
+        pill.add_css_class("rushknow-drag-preview");
+        let (pw, ph) = pill_size_for_edge(pos.edge);
+        pill.set_size_request(pw as i32, ph as i32);
+        let (px, py) = position_to_window_origin(pos, screen_w, screen_h, pw, ph);
+        fixed.put(&pill, px, py);
+
+        window.set_child(Some(&fixed));
+        window.present();
+
+        if let Some(surface) = window.surface() {
+            surface.set_input_region(&cairo::Region::create());
+        }
+
+        Self { window, fixed, pill }
+    }
+
+    fn update(&self, pos: OverlayPosition, screen_w: f64, screen_h: f64) {
+        let (pw, ph) = pill_size_for_edge(pos.edge);
+        self.pill.set_size_request(pw as i32, ph as i32);
+        let (px, py) = position_to_window_origin(pos, screen_w, screen_h, pw, ph);
+        self.fixed.move_(&self.pill, px, py);
+    }
+
+    fn close(self) {
+        self.window.close();
+    }
+}
+
+struct DragState {
+    pointer_start_screen: (f64, f64),
+    pending_position: OverlayPosition,
+    preview: Option<DragPreview>,
 }
 
 pub struct OverlayWindow {
@@ -63,6 +142,9 @@ impl OverlayWindow {
         let drag_handle = Label::new(Some("⋮⋮"));
         drag_handle.add_css_class("rushknow-drag-handle");
         drag_handle.set_tooltip_text(Some("Glisser pour déplacer sur un bord"));
+        if let Some(cursor) = Cursor::from_name("grab", None) {
+            drag_handle.set_cursor(Some(&cursor));
+        }
         container.append(&drag_handle);
 
         let state_dot = GtkBox::new(Orientation::Horizontal, 0);
@@ -119,45 +201,98 @@ impl OverlayWindow {
         let position = Rc::new(RefCell::new(clamp_position(initial_position)));
         apply_layer_position(&window, &container, &budget_bar, *position.borrow());
 
-        // Enable dragging along any of the 4 screen edges via the handle.
+        // Drag via a full-screen transparent preview window so the real layer-shell
+        // surface stays stationary during the drag and Wayland delivers 1:1 pointer deltas.
         let drag = GestureDrag::new();
-        let drag_start_xy = Rc::new(RefCell::new((0.0_f64, 0.0_f64)));
+        let drag_state: Rc<RefCell<Option<DragState>>> = Rc::new(RefCell::new(None));
 
         {
-            let start_xy = Rc::clone(&drag_start_xy);
+            let app_weak = app.downgrade();
+            let win_weak = window.downgrade();
+            let handle_clone = drag_handle.clone();
             let pos_ref = Rc::clone(&position);
-            drag.connect_drag_begin(move |_, _, _| {
+            let drag_state = Rc::clone(&drag_state);
+            drag.connect_drag_begin(move |_, start_x, start_y| {
+                let (Some(app), Some(win)) = (app_weak.upgrade(), win_weak.upgrade()) else {
+                    return;
+                };
                 let (screen_w, screen_h) = monitor_size();
                 let current = *pos_ref.borrow();
-                *start_xy.borrow_mut() = position_to_screen_xy(current, screen_w, screen_h);
+                let (win_w, win_h) = current_window_size(&win, current.edge);
+                let (win_x, win_y) =
+                    position_to_window_origin(current, screen_w, screen_h, win_w, win_h);
+
+                let (local_x, local_y) = handle_clone
+                    .compute_point(&win, &Point::new(start_x as f32, start_y as f32))
+                    .map(|pt| (pt.x() as f64, pt.y() as f64))
+                    .unwrap_or((start_x, start_y));
+
+                let preview = DragPreview::new(&app, current, screen_w, screen_h);
+                win.set_opacity(0.25);
+
+                *drag_state.borrow_mut() = Some(DragState {
+                    pointer_start_screen: (win_x + local_x, win_y + local_y),
+                    pending_position: current,
+                    preview: Some(preview),
+                });
             });
         }
 
         {
-            let start_xy = Rc::clone(&drag_start_xy);
-            let pos_ref = Rc::clone(&position);
-            let win_weak = window.downgrade();
-            let container_clone = container.clone();
-            let bar_clone = budget_bar.clone();
+            let drag_state = Rc::clone(&drag_state);
             drag.connect_drag_update(move |_, dx, dy| {
-                let Some(win) = win_weak.upgrade() else {
+                let mut state_guard = drag_state.borrow_mut();
+                let Some(state) = state_guard.as_mut() else {
                     return;
                 };
                 let (screen_w, screen_h) = monitor_size();
-                let (sx, sy) = *start_xy.borrow();
-                let next_pos = screen_xy_to_position(sx + dx, sy + dy, screen_w, screen_h);
-                if next_pos != *pos_ref.borrow() {
-                    *pos_ref.borrow_mut() = next_pos;
-                    apply_layer_position(&win, &container_clone, &bar_clone, next_pos);
+                let cursor_x = state.pointer_start_screen.0 + dx;
+                let cursor_y = state.pointer_start_screen.1 + dy;
+                let next_pos = screen_xy_to_position(cursor_x, cursor_y, screen_w, screen_h);
+                state.pending_position = next_pos;
+                if let Some(preview) = &state.preview {
+                    preview.update(next_pos, screen_w, screen_h);
                 }
             });
         }
 
-        {
+        let finish_drag = {
+            let win_weak = window.downgrade();
+            let container_clone = container.clone();
+            let bar_clone = budget_bar.clone();
             let pos_ref = Rc::clone(&position);
+            let drag_state = Rc::clone(&drag_state);
             let on_pos = Rc::clone(&callbacks.on_position_changed);
+            Rc::new(move |commit: bool| {
+                let Some(mut state) = drag_state.borrow_mut().take() else {
+                    return;
+                };
+                if let Some(preview) = state.preview.take() {
+                    preview.close();
+                }
+                if let Some(win) = win_weak.upgrade() {
+                    win.set_opacity(1.0);
+                    if commit {
+                        let final_pos = state.pending_position;
+                        *pos_ref.borrow_mut() = final_pos;
+                        apply_layer_position(&win, &container_clone, &bar_clone, final_pos);
+                        (on_pos)(final_pos);
+                    }
+                }
+            })
+        };
+
+        {
+            let finish = Rc::clone(&finish_drag);
             drag.connect_drag_end(move |_, _, _| {
-                (on_pos)(*pos_ref.borrow());
+                finish(true);
+            });
+        }
+
+        {
+            let finish = Rc::clone(&finish_drag);
+            drag.connect_cancel(move |_, _| {
+                finish(false);
             });
         }
 
@@ -218,6 +353,23 @@ fn orientation_for_edge(edge: OverlayEdge) -> Orientation {
     }
 }
 
+fn pill_size_for_edge(edge: OverlayEdge) -> (f64, f64) {
+    match edge {
+        OverlayEdge::Left | OverlayEdge::Right => (VERTICAL_PILL_W, VERTICAL_PILL_H),
+        OverlayEdge::Top | OverlayEdge::Bottom => (HORIZONTAL_PILL_W, HORIZONTAL_PILL_H),
+    }
+}
+
+fn current_window_size(window: &ApplicationWindow, edge: OverlayEdge) -> (f64, f64) {
+    let w = window.width();
+    let h = window.height();
+    if w > 0 && h > 0 {
+        (w as f64, h as f64)
+    } else {
+        pill_size_for_edge(edge)
+    }
+}
+
 fn configure_budget_bar(bar: &ProgressBar, edge: OverlayEdge) {
     match edge {
         OverlayEdge::Left | OverlayEdge::Right => {
@@ -242,8 +394,22 @@ fn apply_layer_position(
     let clamped = clamp_position(pos);
     let (screen_w, screen_h) = monitor_size();
 
-    container.set_orientation(orientation_for_edge(clamped.edge));
+    let new_orientation = orientation_for_edge(clamped.edge);
+    let orientation_changed = container.orientation() != new_orientation;
+    container.set_orientation(new_orientation);
     configure_budget_bar(budget_bar, clamped.edge);
+
+    if orientation_changed {
+        window.set_default_size(-1, -1);
+    }
+
+    let (win_w, win_h) = if orientation_changed {
+        pill_size_for_edge(clamped.edge)
+    } else {
+        current_window_size(window, clamped.edge)
+    };
+    let (origin_x, origin_y) =
+        position_to_window_origin(clamped, screen_w, screen_h, win_w, win_h);
 
     // Reset all anchors first.
     for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
@@ -256,29 +422,25 @@ fn apply_layer_position(
             window.set_anchor(Edge::Left, true);
             window.set_anchor(Edge::Top, true);
             window.set_margin(Edge::Left, EDGE_MARGIN);
-            let top = ((screen_h - 220.0).max(0.0) * clamped.offset).round() as i32;
-            window.set_margin(Edge::Top, top.max(EDGE_MARGIN));
+            window.set_margin(Edge::Top, origin_y.round() as i32);
         }
         OverlayEdge::Right => {
             window.set_anchor(Edge::Right, true);
             window.set_anchor(Edge::Top, true);
             window.set_margin(Edge::Right, EDGE_MARGIN);
-            let top = ((screen_h - 220.0).max(0.0) * clamped.offset).round() as i32;
-            window.set_margin(Edge::Top, top.max(EDGE_MARGIN));
+            window.set_margin(Edge::Top, origin_y.round() as i32);
         }
         OverlayEdge::Top => {
             window.set_anchor(Edge::Top, true);
             window.set_anchor(Edge::Left, true);
             window.set_margin(Edge::Top, EDGE_MARGIN);
-            let left = ((screen_w - 280.0).max(0.0) * clamped.offset).round() as i32;
-            window.set_margin(Edge::Left, left.max(EDGE_MARGIN));
+            window.set_margin(Edge::Left, origin_x.round() as i32);
         }
         OverlayEdge::Bottom => {
             window.set_anchor(Edge::Bottom, true);
             window.set_anchor(Edge::Left, true);
             window.set_margin(Edge::Bottom, EDGE_MARGIN);
-            let left = ((screen_w - 280.0).max(0.0) * clamped.offset).round() as i32;
-            window.set_margin(Edge::Left, left.max(EDGE_MARGIN));
+            window.set_margin(Edge::Left, origin_x.round() as i32);
         }
     }
 }
@@ -305,34 +467,66 @@ fn monitor_size() -> (f64, f64) {
     (FALLBACK_SCREEN_W, FALLBACK_SCREEN_H)
 }
 
-fn position_to_screen_xy(pos: OverlayPosition, w: f64, h: f64) -> (f64, f64) {
-    match pos.edge {
-        OverlayEdge::Left => (EDGE_MARGIN as f64, h * pos.offset),
-        OverlayEdge::Right => (w - EDGE_MARGIN as f64, h * pos.offset),
-        OverlayEdge::Top => (w * pos.offset, EDGE_MARGIN as f64),
-        OverlayEdge::Bottom => (w * pos.offset, h - EDGE_MARGIN as f64),
+/// Computes the exact screen top-left `(x, y)` origin for an overlay pill of size
+/// `(win_w, win_h)` at `pos`. Shared by both `apply_layer_position` and the drag
+/// preview so the preview matches the final snapped placement pixel for pixel.
+fn position_to_window_origin(
+    pos: OverlayPosition,
+    screen_w: f64,
+    screen_h: f64,
+    win_w: f64,
+    win_h: f64,
+) -> (f64, f64) {
+    let clamped = clamp_position(pos);
+    let margin = EDGE_MARGIN as f64;
+    let max_x = (screen_w - win_w - margin).max(margin);
+    let max_y = (screen_h - win_h - margin).max(margin);
+
+    match clamped.edge {
+        OverlayEdge::Left => {
+            let y = ((screen_h - win_h).max(0.0) * clamped.offset).clamp(margin, max_y);
+            (margin, y)
+        }
+        OverlayEdge::Right => {
+            let x = (screen_w - win_w - margin).max(margin);
+            let y = ((screen_h - win_h).max(0.0) * clamped.offset).clamp(margin, max_y);
+            (x, y)
+        }
+        OverlayEdge::Top => {
+            let x = ((screen_w - win_w).max(0.0) * clamped.offset).clamp(margin, max_x);
+            (x, margin)
+        }
+        OverlayEdge::Bottom => {
+            let x = ((screen_w - win_w).max(0.0) * clamped.offset).clamp(margin, max_x);
+            let y = (screen_h - win_h - margin).max(margin);
+            (x, y)
+        }
     }
 }
 
+/// Snaps a screen cursor `(x, y)` to the nearest edge using normalized distances
+/// so all 4 edges are symmetric and effortless to reach on widescreen monitors.
 fn screen_xy_to_position(x: f64, y: f64, w: f64, h: f64) -> OverlayPosition {
-    let cx = x.clamp(0.0, w);
-    let cy = y.clamp(0.0, h);
+    let safe_w = w.max(1.0);
+    let safe_h = h.max(1.0);
+    let cx = x.clamp(0.0, safe_w);
+    let cy = y.clamp(0.0, safe_h);
 
-    let d_left = cx;
-    let d_right = (w - cx).max(0.0);
-    let d_top = cy;
-    let d_bottom = (h - cy).max(0.0);
+    let norm_left = cx / safe_w;
+    let norm_right = (safe_w - cx) / safe_w;
+    let norm_top = cy / safe_h;
+    let norm_bottom = (safe_h - cy) / safe_h;
 
-    let min_d = d_left.min(d_right).min(d_top).min(d_bottom);
+    let min_d = norm_left.min(norm_right).min(norm_top).min(norm_bottom);
 
-    let (edge, offset) = if (min_d - d_left).abs() < f64::EPSILON {
-        (OverlayEdge::Left, cy / h.max(1.0))
-    } else if (min_d - d_right).abs() < f64::EPSILON {
-        (OverlayEdge::Right, cy / h.max(1.0))
-    } else if (min_d - d_top).abs() < f64::EPSILON {
-        (OverlayEdge::Top, cx / w.max(1.0))
+    let (edge, offset) = if (min_d - norm_left).abs() < f64::EPSILON {
+        (OverlayEdge::Left, cy / safe_h)
+    } else if (min_d - norm_right).abs() < f64::EPSILON {
+        (OverlayEdge::Right, cy / safe_h)
+    } else if (min_d - norm_top).abs() < f64::EPSILON {
+        (OverlayEdge::Top, cx / safe_w)
     } else {
-        (OverlayEdge::Bottom, cx / w.max(1.0))
+        (OverlayEdge::Bottom, cx / safe_w)
     };
 
     clamp_position(OverlayPosition { edge, offset })
@@ -343,21 +537,86 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snap_to_nearest_edge() {
-        let p = screen_xy_to_position(10.0, 540.0, 1920.0, 1080.0);
-        assert_eq!(p.edge, OverlayEdge::Left);
-        assert!((p.offset - 0.5).abs() < 0.01);
+    fn snap_to_nearest_edge_normalized_quadrants() {
+        // Widescreen 1920x1080: normalized distance gives Top/Bottom symmetric reach.
+        let left = screen_xy_to_position(120.0, 540.0, 1920.0, 1080.0);
+        assert_eq!(left.edge, OverlayEdge::Left);
+        assert!((left.offset - 0.5).abs() < 0.01);
 
-        let p = screen_xy_to_position(1910.0, 270.0, 1920.0, 1080.0);
-        assert_eq!(p.edge, OverlayEdge::Right);
-        assert!((p.offset - 0.25).abs() < 0.01);
+        let right = screen_xy_to_position(1800.0, 270.0, 1920.0, 1080.0);
+        assert_eq!(right.edge, OverlayEdge::Right);
+        assert!((right.offset - 0.25).abs() < 0.01);
 
-        let p = screen_xy_to_position(960.0, 5.0, 1920.0, 1080.0);
-        assert_eq!(p.edge, OverlayEdge::Top);
-        assert!((p.offset - 0.5).abs() < 0.01);
+        // At (960, 200): norm_top = 0.185 < norm_left = 0.5 -> Top
+        let top = screen_xy_to_position(960.0, 200.0, 1920.0, 1080.0);
+        assert_eq!(top.edge, OverlayEdge::Top);
+        assert!((top.offset - 0.5).abs() < 0.01);
 
-        let p = screen_xy_to_position(960.0, 1075.0, 1920.0, 1080.0);
-        assert_eq!(p.edge, OverlayEdge::Bottom);
-        assert!((p.offset - 0.5).abs() < 0.01);
+        // At (400, 100): norm_top = 0.093 < norm_left = 0.208 -> Top
+        let upper_left_top = screen_xy_to_position(400.0, 100.0, 1920.0, 1080.0);
+        assert_eq!(upper_left_top.edge, OverlayEdge::Top);
+
+        // At (960, 880): norm_bottom = 0.185 -> Bottom
+        let bottom = screen_xy_to_position(960.0, 880.0, 1920.0, 1080.0);
+        assert_eq!(bottom.edge, OverlayEdge::Bottom);
+        assert!((bottom.offset - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn position_to_window_origin_aligns_all_four_edges() {
+        let (sw, sh) = (1920.0, 1080.0);
+        let m = EDGE_MARGIN as f64;
+
+        let (lx, ly) = position_to_window_origin(
+            OverlayPosition {
+                edge: OverlayEdge::Left,
+                offset: 0.5,
+            },
+            sw,
+            sh,
+            VERTICAL_PILL_W,
+            VERTICAL_PILL_H,
+        );
+        assert_eq!(lx, m);
+        assert!((ly - (sh - VERTICAL_PILL_H) * 0.5).abs() < f64::EPSILON);
+
+        let (rx, ry) = position_to_window_origin(
+            OverlayPosition {
+                edge: OverlayEdge::Right,
+                offset: 0.5,
+            },
+            sw,
+            sh,
+            VERTICAL_PILL_W,
+            VERTICAL_PILL_H,
+        );
+        assert!((rx - (sw - VERTICAL_PILL_W - m)).abs() < f64::EPSILON);
+        assert!((ry - (sh - VERTICAL_PILL_H) * 0.5).abs() < f64::EPSILON);
+
+        let (tx, ty) = position_to_window_origin(
+            OverlayPosition {
+                edge: OverlayEdge::Top,
+                offset: 0.5,
+            },
+            sw,
+            sh,
+            HORIZONTAL_PILL_W,
+            HORIZONTAL_PILL_H,
+        );
+        assert!((tx - (sw - HORIZONTAL_PILL_W) * 0.5).abs() < f64::EPSILON);
+        assert_eq!(ty, m);
+
+        let (bx, by) = position_to_window_origin(
+            OverlayPosition {
+                edge: OverlayEdge::Bottom,
+                offset: 0.5,
+            },
+            sw,
+            sh,
+            HORIZONTAL_PILL_W,
+            HORIZONTAL_PILL_H,
+        );
+        assert!((bx - (sw - HORIZONTAL_PILL_W) * 0.5).abs() < f64::EPSILON);
+        assert!((by - (sh - HORIZONTAL_PILL_H - m)).abs() < f64::EPSILON);
     }
 }

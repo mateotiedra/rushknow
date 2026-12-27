@@ -35,13 +35,26 @@ window.rushknow-overlay-window {
 }
 
 .rushknow-drag-handle {
-    color: rgba(230, 233, 242, 0.45);
+    color: rgba(230, 233, 242, 0.55);
     font-size: 13px;
-    padding: 2px 4px;
+    padding: 6px 8px;
+    border-radius: 10px;
 }
 
 .rushknow-drag-handle:hover {
-    color: rgba(230, 233, 242, 0.85);
+    color: rgba(230, 233, 242, 0.95);
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+window.rushknow-drag-canvas {
+    background-color: transparent;
+}
+
+.rushknow-drag-preview {
+    background-color: rgba(122, 162, 247, 0.22);
+    border: 2px dashed rgba(122, 162, 247, 0.85);
+    border-radius: 20px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
 }
 
 .rushknow-state-dot {

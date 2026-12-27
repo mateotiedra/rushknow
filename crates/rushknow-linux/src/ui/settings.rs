@@ -185,8 +185,6 @@ impl SettingsWindow {
 }
 
 fn preset_description(preset: Preset) -> &'static str {
-    let cfg = preset.config();
-    let _ = cfg;
     match preset {
         Preset::Strict => {
             "Strict : délai de grâce court, recharge lente, relances fréquentes."
