@@ -1384,6 +1384,32 @@ fn disabled_focus_config_never_suggests_breaks() {
 }
 
 #[test]
+fn disabling_focus_blocks_mid_session_reverts_to_unbounded_revision() {
+    use rushknow_core::FocusConfig;
+
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+    session.tick(secs(120), VadSignal::Speech);
+    assert_eq!(session.focus_block_number(), 1);
+    assert_eq!(session.focus_block_elapsed(), secs(120));
+
+    let disabled = FocusConfig {
+        enabled: false,
+        ..FocusConfig::default()
+    };
+    session.set_focus_config(disabled);
+    assert!(!session.focus_config().enabled);
+    assert_eq!(session.focus_block_number(), 0);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(session.focus_block_progress(), 0.0);
+
+    session.tick(secs(60), VadSignal::Speech);
+    assert_eq!(session.focus_block_number(), 0);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(session.focus_block_progress(), 0.0);
+}
+
+#[test]
 fn formats_short_and_long_break_markers() {
     use rushknow_core::transcript::format_break_marker;
     use rushknow_core::BreakKind;

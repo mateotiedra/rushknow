@@ -204,9 +204,21 @@ impl Session {
     }
 
     pub fn set_focus_config(&mut self, focus_config: FocusConfig) {
+        let was_enabled = self.focus_config.enabled;
+        let now_enabled = focus_config.enabled;
         self.focus_config = focus_config;
         self.drift
             .set_min_block_duration(self.focus_config.min_block_duration());
+        if !now_enabled {
+            self.focus_block_number = 0;
+            self.focus_block_elapsed = Duration::ZERO;
+            self.completed_blocks_in_cycle = 0;
+            self.drift.reset(self.focus_config.min_block_duration());
+        } else if !was_enabled && self.state != SessionState::Idle && self.focus_block_number == 0 {
+            self.focus_block_number = 1;
+            self.focus_block_elapsed = Duration::ZERO;
+            self.drift.reset(self.focus_config.min_block_duration());
+        }
     }
 
     pub fn focus_drift(&self) -> FocusDriftSnapshot {

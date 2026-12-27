@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::Application;
-use rushknow_core::config::{BreakKind, OverlayPosition, TranscriptionConfig};
+use rushknow_core::config::{BreakKind, FocusConfig, OverlayPosition, TranscriptionConfig};
 use rushknow_core::preset::Preset;
 use rushknow_core::{
     BreakSuggestionState, NudgeTone, Session, SessionEvent, SessionState, VadSignal, DEFAULT_SEED,
@@ -198,6 +198,9 @@ impl AppState {
     }
 
     fn handle_session_events(&mut self, events: &[SessionEvent]) {
+        let has_break_suggestion = events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::BreakSuggested { .. }));
         for event in events {
             match *event {
                 SessionEvent::PreAlert => {
@@ -205,7 +208,12 @@ impl AppState {
                 }
                 SessionEvent::Nudge(nudge) => {
                     self.transcript.record_nudge();
-                    self.player.play_nudge(nudge.tone);
+                    if !has_break_suggestion {
+                        self.player.play_nudge(nudge.tone);
+                    }
+                }
+                SessionEvent::BreakSuggested { .. } => {
+                    self.player.play_break_suggestion();
                 }
                 SessionEvent::AutoPaused => {
                     self.transcript
@@ -215,7 +223,11 @@ impl AppState {
                     self.transcript
                         .on_break_started(&self.config.transcription, kind, duration);
                 }
-                SessionEvent::BreakEnded | SessionEvent::FocusBlockStarted { .. } => {
+                SessionEvent::BreakEnded => {
+                    self.transcript.on_break_ended();
+                    self.player.play_break_end();
+                }
+                SessionEvent::FocusBlockStarted { .. } => {
                     self.transcript.on_break_ended();
                 }
                 _ => {}
@@ -271,6 +283,15 @@ impl AppState {
         self.config.preset = preset;
         if let Err(err) = config_store::save_config(&self.config) {
             eprintln!("rushknow: impossible de sauvegarder la configuration : {err}");
+        }
+        self.refresh_overlay();
+    }
+
+    fn set_focus_config(&mut self, cfg: FocusConfig) {
+        self.session.set_focus_config(cfg.clone());
+        self.config.focus = cfg;
+        if let Err(err) = config_store::save_config(&self.config) {
+            eprintln!("rushknow: impossible de sauvegarder la configuration focus : {err}");
         }
         self.refresh_overlay();
     }
@@ -584,10 +605,11 @@ fn main() -> std::process::ExitCode {
                         return;
                     }
                 }
-                let (preset, transcription, diagnostics, snapshot, transcript_indicator) = {
+                let (preset, focus, transcription, diagnostics, snapshot, transcript_indicator) = {
                     let s = state.borrow();
                     (
                         s.session.preset(),
+                        s.config.focus.clone(),
                         s.config.transcription.clone(),
                         s.diagnostics.clone(),
                         SessionUiSnapshot::from_session(&s.session),
@@ -595,11 +617,13 @@ fn main() -> std::process::ExitCode {
                     )
                 };
                 let state_for_preset = Rc::clone(&state);
+                let state_for_focus = Rc::clone(&state);
                 let state_for_stt = Rc::clone(&state);
                 let on_quit_cb = Rc::clone(&on_quit);
                 let win = SettingsWindow::show(
                     &app,
                     preset,
+                    focus,
                     transcription,
                     diagnostics,
                     SettingsCallbacks {
@@ -608,6 +632,9 @@ fn main() -> std::process::ExitCode {
                         on_stop: Rc::clone(&on_stop),
                         on_preset_change: Rc::new(move |new_preset| {
                             state_for_preset.borrow_mut().set_preset(new_preset);
+                        }),
+                        on_focus_change: Rc::new(move |new_focus| {
+                            state_for_focus.borrow_mut().set_focus_config(new_focus);
                         }),
                         on_transcription_change: Rc::new(move |new_cfg| {
                             state_for_stt.borrow_mut().set_transcription_config(new_cfg);

@@ -40,6 +40,11 @@ CLIPS: list[tuple[str, str, str]] = [
     ("insistent_02.ogg", "On continue sur tes slides ?", "+0%"),
     ("insistent_03.ogg", "Reviens avec moi, explique la suite à voix haute.", "+0%"),
     ("insistent_04.ogg", "C'est le moment de relancer. Dis ce que tu comprends.", "+0%"),
+    ("break_suggest_01.ogg", "Tu as bien avancé. Envie d'une petite pause ?", "-5%"),
+    ("break_suggest_02.ogg", "Bonne séquence ! Tu peux faire une pause si tu veux.", "-5%"),
+    ("break_suggest_03.ogg", "C'est un bon moment pour souffler quelques minutes.", "-5%"),
+    ("break_end_01.ogg", "Ta pause est terminée. Prêt à reprendre quand tu veux.", "-5%"),
+    ("break_end_02.ogg", "Bienvenue de retour. Reprends à ton rythme.", "-5%"),
 ]
 
 
