@@ -7,7 +7,7 @@ use std::time::Duration;
 use gtk4::gdk::Display;
 use gtk4::prelude::WidgetExt;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, STYLE_PROVIDER_PRIORITY_USER};
-use rushknow_core::config::BreakKind;
+use rushknow_core::config::{BreakKind, DriftSensitivity, FocusConfig, FocusMode};
 use rushknow_core::session::{BreakSuggestionReason, BreakSuggestionState, SessionState};
 
 const BREAK_SUGGESTION_CLASSES: [&str; 2] = ["is-break-pending", "is-break-suggested"];
@@ -235,6 +235,79 @@ pub fn apply_break_suggestion_class(widget: &impl WidgetExt, suggestion: BreakSu
             widget.add_css_class(class);
         }
     }
+}
+
+/// Visibility state of adaptive Focus Block and Rest Break settings controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusSettingsVisibility {
+    pub shared_controls_visible: bool,
+    pub adaptive_controls_visible: bool,
+    pub fixed_controls_visible: bool,
+}
+
+impl FocusSettingsVisibility {
+    pub fn from_config(cfg: &FocusConfig) -> Self {
+        Self {
+            shared_controls_visible: cfg.enabled,
+            adaptive_controls_visible: cfg.enabled && cfg.mode == FocusMode::Adaptive,
+            fixed_controls_visible: cfg.enabled && cfg.mode == FocusMode::Fixed,
+        }
+    }
+}
+
+pub fn focus_mode_label(mode: FocusMode) -> &'static str {
+    match mode {
+        FocusMode::Adaptive => "Adaptatif",
+        FocusMode::Fixed => "Fixe",
+    }
+}
+
+pub fn focus_mode_description(mode: FocusMode) -> &'static str {
+    match mode {
+        FocusMode::Adaptive => {
+            "Adaptatif : détecte la dérive de concentration et propose une pause proportionnelle."
+        }
+        FocusMode::Fixed => {
+            "Fixe : suggère une pause à la durée cible avec une durée de pause constante."
+        }
+    }
+}
+
+pub fn drift_sensitivity_label(sensitivity: DriftSensitivity) -> &'static str {
+    match sensitivity {
+        DriftSensitivity::Gentle => "Douce",
+        DriftSensitivity::Normal => "Normale",
+        DriftSensitivity::Sensitive => "Sensible",
+    }
+}
+
+pub fn drift_sensitivity_description(sensitivity: DriftSensitivity) -> &'static str {
+    match sensitivity {
+        DriftSensitivity::Gentle => {
+            "Douce : tolère davantage de pauses avant de suggérer une pause."
+        }
+        DriftSensitivity::Normal => {
+            "Normale : équilibre recommandé pour la détection de dérive."
+        }
+        DriftSensitivity::Sensitive => {
+            "Sensible : suggère une pause plus tôt dès que le rythme fléchit."
+        }
+    }
+}
+
+/// Enforces ordered duration bounds and safe ratio limits on a [`FocusConfig`].
+pub fn normalize_focus_config(mut cfg: FocusConfig) -> FocusConfig {
+    if cfg.target_block_mins < cfg.min_block_mins {
+        cfg.target_block_mins = cfg.min_block_mins;
+    }
+    if cfg.max_block_mins < cfg.target_block_mins {
+        cfg.max_block_mins = cfg.target_block_mins;
+    }
+    if cfg.short_break_max_mins < cfg.short_break_min_mins {
+        cfg.short_break_max_mins = cfg.short_break_min_mins;
+    }
+    cfg.short_break_ratio = cfg.short_break_ratio.clamp(0.05, 1.0);
+    cfg
 }
 
 /// Applies the `is-pre-alert` CSS class idempotently.
@@ -537,5 +610,88 @@ mod tests {
         assert_eq!(format_thinking_countdown(Duration::from_secs(45)), "45s");
         assert_eq!(format_thinking_countdown(Duration::from_secs(60)), "1m00");
         assert_eq!(format_thinking_countdown(Duration::from_secs(75)), "1m15");
+    }
+
+    #[test]
+    fn focus_settings_visibility_reflects_enabled_and_mode() {
+        use rushknow_core::config::{FocusConfig, FocusMode};
+
+        let adaptive = FocusConfig {
+            enabled: true,
+            mode: FocusMode::Adaptive,
+            ..FocusConfig::default()
+        };
+        let vis = FocusSettingsVisibility::from_config(&adaptive);
+        assert!(vis.shared_controls_visible);
+        assert!(vis.adaptive_controls_visible);
+        assert!(!vis.fixed_controls_visible);
+
+        let fixed = FocusConfig {
+            enabled: true,
+            mode: FocusMode::Fixed,
+            ..FocusConfig::default()
+        };
+        let vis = FocusSettingsVisibility::from_config(&fixed);
+        assert!(vis.shared_controls_visible);
+        assert!(!vis.adaptive_controls_visible);
+        assert!(vis.fixed_controls_visible);
+
+        let disabled = FocusConfig {
+            enabled: false,
+            mode: FocusMode::Adaptive,
+            ..FocusConfig::default()
+        };
+        let vis = FocusSettingsVisibility::from_config(&disabled);
+        assert!(!vis.shared_controls_visible);
+        assert!(!vis.adaptive_controls_visible);
+        assert!(!vis.fixed_controls_visible);
+    }
+
+    #[test]
+    fn focus_mode_and_sensitivity_labels_and_descriptions() {
+        use rushknow_core::config::{DriftSensitivity, FocusMode};
+
+        assert_eq!(focus_mode_label(FocusMode::Adaptive), "Adaptatif");
+        assert_eq!(focus_mode_label(FocusMode::Fixed), "Fixe");
+        assert!(!focus_mode_description(FocusMode::Adaptive).is_empty());
+        assert!(!focus_mode_description(FocusMode::Fixed).is_empty());
+
+        assert_eq!(drift_sensitivity_label(DriftSensitivity::Gentle), "Douce");
+        assert_eq!(drift_sensitivity_label(DriftSensitivity::Normal), "Normale");
+        assert_eq!(
+            drift_sensitivity_label(DriftSensitivity::Sensitive),
+            "Sensible"
+        );
+        assert!(!drift_sensitivity_description(DriftSensitivity::Gentle).is_empty());
+        assert!(!drift_sensitivity_description(DriftSensitivity::Normal).is_empty());
+        assert!(!drift_sensitivity_description(DriftSensitivity::Sensitive).is_empty());
+    }
+
+    #[test]
+    fn normalize_focus_config_enforces_ordered_bounds() {
+        use rushknow_core::config::FocusConfig;
+
+        let inverted = FocusConfig {
+            min_block_mins: 40,
+            target_block_mins: 20,
+            max_block_mins: 30,
+            short_break_ratio: 1.5,
+            short_break_min_mins: 12,
+            short_break_max_mins: 5,
+            ..FocusConfig::default()
+        };
+        let normalized = normalize_focus_config(inverted);
+        assert_eq!(normalized.min_block_mins, 40);
+        assert_eq!(normalized.target_block_mins, 40);
+        assert_eq!(normalized.max_block_mins, 40);
+        assert!((normalized.short_break_ratio - 1.0).abs() < f64::EPSILON);
+        assert_eq!(normalized.short_break_min_mins, 12);
+        assert_eq!(normalized.short_break_max_mins, 12);
+
+        let low_ratio = FocusConfig {
+            short_break_ratio: 0.0,
+            ..FocusConfig::default()
+        };
+        assert!((normalize_focus_config(low_ratio).short_break_ratio - 0.05).abs() < f64::EPSILON);
     }
 }

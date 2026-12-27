@@ -199,7 +199,17 @@ impl Session {
     }
 
     pub fn set_focus_config(&mut self, focus_config: FocusConfig) {
+        let was_enabled = self.focus_config.enabled;
+        let now_enabled = focus_config.enabled;
         self.focus_config = focus_config;
+        if !now_enabled {
+            self.focus_block_number = 0;
+            self.focus_block_elapsed = Duration::ZERO;
+            self.completed_blocks_in_cycle = 0;
+        } else if !was_enabled && self.state != SessionState::Idle && self.focus_block_number == 0 {
+            self.focus_block_number = 1;
+            self.focus_block_elapsed = Duration::ZERO;
+        }
     }
 
     pub fn focus_block_elapsed(&self) -> Duration {
