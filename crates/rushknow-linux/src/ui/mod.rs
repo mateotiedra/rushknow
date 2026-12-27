@@ -7,15 +7,18 @@ use std::time::Duration;
 use gtk4::gdk::Display;
 use gtk4::prelude::WidgetExt;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, STYLE_PROVIDER_PRIORITY_USER};
+use rushknow_core::config::BreakKind;
 use rushknow_core::session::SessionState;
 
-const SESSION_STATE_CLASSES: [&str; 6] = [
+const SESSION_STATE_CLASSES: [&str; 8] = [
     "state-idle",
     "state-listening",
     "state-speaking",
     "state-thinking",
     "state-nudging",
     "state-paused",
+    "state-on-break",
+    "state-awaiting-resume",
 ];
 
 const MOMENTUM_CLASSES: [&str; 3] = [
@@ -60,6 +63,14 @@ pub struct SessionUiSnapshot {
     pub is_pre_alert: bool,
     pub thinking_remaining: Option<Duration>,
     pub thinking_progress: f64,
+    pub focus_enabled: bool,
+    pub focus_block_number: u32,
+    pub focus_block_elapsed: Duration,
+    pub focus_block_target: Duration,
+    pub focus_block_progress: f64,
+    pub break_kind: Option<BreakKind>,
+    pub break_remaining: Option<Duration>,
+    pub break_progress: f64,
 }
 
 impl SessionUiSnapshot {
@@ -74,6 +85,16 @@ impl SessionUiSnapshot {
             thinking_remaining: (state == SessionState::Thinking)
                 .then(|| session.thinking_remaining()),
             thinking_progress: session.thinking_progress(),
+            focus_enabled: session.focus_config().enabled,
+            focus_block_number: session.focus_block_number(),
+            focus_block_elapsed: session.focus_block_elapsed(),
+            focus_block_target: session.focus_config().target_block_duration(),
+            focus_block_progress: session.focus_block_progress(),
+            break_kind: (state == SessionState::OnBreak)
+                .then(|| session.break_kind())
+                .flatten(),
+            break_remaining: (state == SessionState::OnBreak).then(|| session.break_remaining()),
+            break_progress: session.break_progress(),
         }
     }
 }
@@ -131,6 +152,41 @@ pub fn session_ui_state(state: SessionState) -> SessionUiState {
             menu_toggle_label: "▶ Reprendre",
             stop_enabled: true,
         },
+        SessionState::OnBreak => SessionUiState {
+            css_class: "state-on-break",
+            label: "Repos",
+            compact_toggle_icon: "▶",
+            menu_toggle_label: "▶ Reprendre tôt",
+            stop_enabled: true,
+        },
+        SessionState::AwaitingResume => SessionUiState {
+            css_class: "state-awaiting-resume",
+            label: "Prêt à reprendre",
+            compact_toggle_icon: "▶",
+            menu_toggle_label: "▶ Reprendre",
+            stop_enabled: true,
+        },
+    }
+}
+
+/// Formats Focus Block progress concisely for the overlay (e.g. `B1 12/30m`).
+pub fn format_focus_block_progress(block_number: u32, elapsed: Duration, target: Duration) -> String {
+    let elapsed_mins = elapsed.as_secs() / 60;
+    let target_mins = (target.as_secs() / 60).max(1);
+    format!("B{block_number} {elapsed_mins}/{target_mins}m")
+}
+
+/// Contextual label/tooltip for the overlay break control.
+pub fn overlay_break_action(state: SessionState) -> Option<(&'static str, &'static str)> {
+    match state {
+        SessionState::Idle => None,
+        SessionState::OnBreak => Some(("▶", "Reprendre tôt (terminer la pause)")),
+        SessionState::AwaitingResume => Some(("▶", "Reprendre le prochain bloc")),
+        SessionState::Listening
+        | SessionState::Speaking
+        | SessionState::Thinking
+        | SessionState::Nudging
+        | SessionState::Paused => Some(("☕", "Prendre une pause")),
     }
 }
 
@@ -302,6 +358,66 @@ mod tests {
         assert_eq!(paused.compact_toggle_icon, "▶");
         assert_eq!(paused.menu_toggle_label, "▶ Reprendre");
         assert!(paused.stop_enabled);
+
+        let on_break = session_ui_state(SessionState::OnBreak);
+        assert_eq!(on_break.css_class, "state-on-break");
+        assert_eq!(on_break.label, "Repos");
+        assert_eq!(on_break.compact_toggle_icon, "▶");
+        assert_eq!(on_break.menu_toggle_label, "▶ Reprendre tôt");
+        assert!(on_break.stop_enabled);
+
+        let awaiting = session_ui_state(SessionState::AwaitingResume);
+        assert_eq!(awaiting.css_class, "state-awaiting-resume");
+        assert_eq!(awaiting.label, "Prêt à reprendre");
+        assert_eq!(awaiting.compact_toggle_icon, "▶");
+        assert_eq!(awaiting.menu_toggle_label, "▶ Reprendre");
+        assert!(awaiting.stop_enabled);
+    }
+
+    #[test]
+    fn focus_block_and_break_ui_snapshot_helpers() {
+        let mut session = rushknow_core::Session::new(rushknow_core::Preset::Normal);
+        let idle = SessionUiSnapshot::from_session(&session);
+        assert_eq!(idle.focus_block_number, 0);
+        assert_eq!(idle.break_remaining, None);
+        assert_eq!(overlay_break_action(SessionState::Idle), None);
+
+        session.start();
+        session.tick(Duration::from_secs(12 * 60), rushknow_core::VadSignal::Speech);
+        let active = SessionUiSnapshot::from_session(&session);
+        assert_eq!(active.focus_block_number, 1);
+        assert_eq!(active.focus_block_elapsed, Duration::from_secs(12 * 60));
+        assert_eq!(
+            format_focus_block_progress(
+                active.focus_block_number,
+                active.focus_block_elapsed,
+                active.focus_block_target,
+            ),
+            "B1 12/30m"
+        );
+        assert_eq!(
+            overlay_break_action(SessionState::Speaking),
+            Some(("☕", "Prendre une pause"))
+        );
+
+        session.start_break();
+        let on_break = SessionUiSnapshot::from_session(&session);
+        assert_eq!(on_break.state, SessionState::OnBreak);
+        assert_eq!(on_break.break_kind, Some(BreakKind::Short));
+        assert_eq!(on_break.break_remaining, Some(Duration::from_secs(5 * 60)));
+        assert_eq!(
+            overlay_break_action(SessionState::OnBreak),
+            Some(("▶", "Reprendre tôt (terminer la pause)"))
+        );
+
+        session.tick(Duration::from_secs(5 * 60), rushknow_core::VadSignal::Silence);
+        let awaiting = SessionUiSnapshot::from_session(&session);
+        assert_eq!(awaiting.state, SessionState::AwaitingResume);
+        assert_eq!(awaiting.break_remaining, None);
+        assert_eq!(
+            overlay_break_action(SessionState::AwaitingResume),
+            Some(("▶", "Reprendre le prochain bloc"))
+        );
     }
 
     #[test]

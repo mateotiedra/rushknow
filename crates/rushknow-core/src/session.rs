@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::PauseBudget;
+use crate::config::{BreakKind, FocusConfig};
 use crate::nudge::{NudgeEvent, NudgePolicy, NudgeTickOutcome, NudgeTone, DEFAULT_SEED};
 use crate::preset::{Preset, PresetConfig};
 use crate::vad::VadSignal;
@@ -17,6 +18,8 @@ pub enum SessionState {
     Thinking,
     Nudging,
     Paused,
+    OnBreak,
+    AwaitingResume,
 }
 
 /// Events emitted by [`Session`] transitions and ticks.
@@ -30,6 +33,14 @@ pub enum SessionEvent {
     PreAlert,
     Nudge(NudgeEvent),
     AutoPaused,
+    FocusBlockStarted {
+        block_number: u32,
+    },
+    BreakStarted {
+        kind: BreakKind,
+        duration: Duration,
+    },
+    BreakEnded,
 }
 
 /// Pure, deterministic spoken revision session state machine.
@@ -37,12 +48,21 @@ pub enum SessionEvent {
 pub struct Session {
     state: SessionState,
     preset: Preset,
+    focus_config: FocusConfig,
     budget: PauseBudget,
     nudge_policy: NudgePolicy,
     needs_recovery_floor: bool,
     pre_alert_emitted: bool,
     thinking_remaining: Duration,
     thinking_total: Duration,
+    focus_block_elapsed: Duration,
+    focus_block_number: u32,
+    completed_blocks_in_cycle: u32,
+    pause_elapsed: Duration,
+    break_kind: Option<BreakKind>,
+    break_remaining: Duration,
+    break_total: Duration,
+    awaiting_resume_elapsed: Duration,
 }
 
 impl Session {
@@ -51,16 +71,29 @@ impl Session {
     }
 
     pub fn new_with_seed(preset: Preset, seed: u64) -> Self {
+        Self::new_with_focus(preset, seed, FocusConfig::default())
+    }
+
+    pub fn new_with_focus(preset: Preset, seed: u64, focus_config: FocusConfig) -> Self {
         let config = preset.config();
         Self {
             state: SessionState::Idle,
             preset,
+            focus_config,
             budget: PauseBudget::new(config),
             nudge_policy: NudgePolicy::from_config(config, seed),
             needs_recovery_floor: false,
             pre_alert_emitted: false,
             thinking_remaining: Duration::ZERO,
             thinking_total: Duration::ZERO,
+            focus_block_elapsed: Duration::ZERO,
+            focus_block_number: 0,
+            completed_blocks_in_cycle: 0,
+            pause_elapsed: Duration::ZERO,
+            break_kind: None,
+            break_remaining: Duration::ZERO,
+            break_total: Duration::ZERO,
+            awaiting_resume_elapsed: Duration::ZERO,
         }
     }
 
@@ -131,6 +164,64 @@ impl Session {
         (self.thinking_remaining.as_secs_f64() / total_secs).clamp(0.0, 1.0)
     }
 
+    pub fn focus_config(&self) -> &FocusConfig {
+        &self.focus_config
+    }
+
+    pub fn set_focus_config(&mut self, focus_config: FocusConfig) {
+        self.focus_config = focus_config;
+    }
+
+    pub fn focus_block_elapsed(&self) -> Duration {
+        self.focus_block_elapsed
+    }
+
+    pub fn focus_block_number(&self) -> u32 {
+        self.focus_block_number
+    }
+
+    pub fn focus_block_progress(&self) -> f64 {
+        if !self.focus_config.enabled || self.state == SessionState::Idle {
+            return 0.0;
+        }
+        let target_secs = self.focus_config.target_block_duration().as_secs_f64();
+        if target_secs <= 0.0 {
+            return 0.0;
+        }
+        (self.focus_block_elapsed.as_secs_f64() / target_secs).clamp(0.0, 1.0)
+    }
+
+    pub fn completed_blocks_in_cycle(&self) -> u32 {
+        self.completed_blocks_in_cycle
+    }
+
+    pub fn pause_elapsed(&self) -> Duration {
+        self.pause_elapsed
+    }
+
+    pub fn break_kind(&self) -> Option<BreakKind> {
+        self.break_kind
+    }
+
+    pub fn break_remaining(&self) -> Duration {
+        self.break_remaining
+    }
+
+    pub fn break_progress(&self) -> f64 {
+        if self.state != SessionState::OnBreak {
+            return 0.0;
+        }
+        let total_secs = self.break_total.as_secs_f64();
+        if total_secs <= 0.0 {
+            return 0.0;
+        }
+        (self.break_remaining.as_secs_f64() / total_secs).clamp(0.0, 1.0)
+    }
+
+    pub fn awaiting_resume_elapsed(&self) -> Duration {
+        self.awaiting_resume_elapsed
+    }
+
     /// Returns `true` when the session is actively monitoring speech, thinking, or nudging.
     pub fn is_active(&self) -> bool {
         matches!(
@@ -150,9 +241,16 @@ impl Session {
         self.budget.reset_to_grace_period();
         self.nudge_policy.reset();
         self.clear_ephemeral_state();
-        self.transition_to(SessionState::Listening)
-            .into_iter()
-            .collect()
+        self.reset_focus_state();
+        let mut events = Vec::new();
+        if let Some(ev) = self.transition_to(SessionState::Listening) {
+            events.push(ev);
+        }
+        if self.focus_config.enabled {
+            self.focus_block_number = 1;
+            events.push(SessionEvent::FocusBlockStarted { block_number: 1 });
+        }
+        events
     }
 
     /// Opens an explicit, time-boxed silent thinking window ending with a spoken check-in.
@@ -174,30 +272,88 @@ impl Session {
             .collect()
     }
 
-    /// Pauses an active session without discarding the remaining pause budget.
-    pub fn pause(&mut self) -> Vec<SessionEvent> {
-        if !self.is_active() {
+    /// Manually starts a Rest Break from any active or paused state.
+    pub fn start_break(&mut self) -> Vec<SessionEvent> {
+        if matches!(
+            self.state,
+            SessionState::Idle | SessionState::OnBreak | SessionState::AwaitingResume
+        ) {
             return Vec::new();
         }
         self.nudge_policy.reset();
         self.budget.reset_speech_streak();
         self.clear_ephemeral_state();
+        self.pause_elapsed = Duration::ZERO;
+        self.awaiting_resume_elapsed = Duration::ZERO;
+        self.completed_blocks_in_cycle = self.completed_blocks_in_cycle.saturating_add(1);
+        let (kind, duration) = self
+            .focus_config
+            .next_break_duration(self.completed_blocks_in_cycle, self.focus_block_elapsed);
+        self.break_kind = Some(kind);
+        self.break_total = duration;
+        self.break_remaining = duration;
+
+        let mut events = Vec::new();
+        if let Some(ev) = self.transition_to(SessionState::OnBreak) {
+            events.push(ev);
+        }
+        events.push(SessionEvent::BreakStarted { kind, duration });
+        events
+    }
+
+    /// Explicitly ends an active Rest Break early and starts the next Focus Block.
+    pub fn end_break(&mut self) -> Vec<SessionEvent> {
+        if self.state != SessionState::OnBreak {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        self.finish_break_cycle_if_long();
+        events.push(SessionEvent::BreakEnded);
+        self.begin_next_focus_block(SessionState::Listening, &mut events);
+        events
+    }
+
+    /// Pauses an active session without discarding the remaining pause budget.
+    pub fn pause(&mut self) -> Vec<SessionEvent> {
+        if !self.is_active() && self.state != SessionState::AwaitingResume {
+            return Vec::new();
+        }
+        self.nudge_policy.reset();
+        self.budget.reset_speech_streak();
+        self.clear_ephemeral_state();
+        self.pause_elapsed = Duration::ZERO;
+        self.awaiting_resume_elapsed = Duration::ZERO;
         self.transition_to(SessionState::Paused)
             .into_iter()
             .collect()
     }
 
-    /// Resumes a paused session into [`SessionState::Listening`].
+    /// Resumes from [`SessionState::Paused`], [`SessionState::AwaitingResume`], or ends [`SessionState::OnBreak`] early.
     pub fn resume(&mut self) -> Vec<SessionEvent> {
-        if self.state != SessionState::Paused {
-            return Vec::new();
+        match self.state {
+            SessionState::Paused => {
+                let reset_block = self.focus_config.enabled
+                    && self.pause_elapsed >= self.focus_config.short_break_floor();
+                self.pause_elapsed = Duration::ZERO;
+                if reset_block {
+                    self.focus_block_elapsed = Duration::ZERO;
+                    self.budget.reset_to_grace_period();
+                }
+                self.transition_to(SessionState::Listening)
+                    .into_iter()
+                    .collect()
+            }
+            SessionState::OnBreak => self.end_break(),
+            SessionState::AwaitingResume => {
+                let mut events = Vec::new();
+                self.begin_next_focus_block(SessionState::Listening, &mut events);
+                events
+            }
+            _ => Vec::new(),
         }
-        self.transition_to(SessionState::Listening)
-            .into_iter()
-            .collect()
     }
 
-    /// Stops any non-idle session and resets budget and nudge state.
+    /// Stops any non-idle session and resets budget, nudge, and focus block state.
     pub fn stop(&mut self) -> Vec<SessionEvent> {
         if self.state == SessionState::Idle {
             return Vec::new();
@@ -205,6 +361,7 @@ impl Session {
         self.nudge_policy.reset();
         self.budget.reset_to_grace_period();
         self.clear_ephemeral_state();
+        self.reset_focus_state();
         self.transition_to(SessionState::Idle).into_iter().collect()
     }
 
@@ -220,6 +377,59 @@ impl Session {
     pub fn tick(&mut self, dt: Duration, vad: VadSignal) -> Vec<SessionEvent> {
         let mut events = Vec::new();
 
+        if self.state == SessionState::Paused {
+            self.pause_elapsed = self.pause_elapsed.saturating_add(dt);
+            return events;
+        }
+
+        if self.state == SessionState::OnBreak {
+            self.break_remaining = self.break_remaining.saturating_sub(dt);
+            if self.break_remaining.is_zero() {
+                self.break_total = Duration::ZERO;
+                self.awaiting_resume_elapsed = Duration::ZERO;
+                self.finish_break_cycle_if_long();
+                events.push(SessionEvent::BreakEnded);
+                if let Some(ev) = self.transition_to(SessionState::AwaitingResume) {
+                    events.push(ev);
+                }
+            }
+            return events;
+        }
+
+        if self.state == SessionState::AwaitingResume {
+            if vad == VadSignal::Muted {
+                return events;
+            }
+            match vad {
+                VadSignal::Speech => {
+                    let was_in_burst = self.budget.is_in_speech_burst();
+                    let now_in_burst = self.budget.record_speech(dt);
+                    if now_in_burst {
+                        self.begin_next_focus_block(SessionState::Speaking, &mut events);
+                        if !was_in_burst {
+                            events.push(SessionEvent::SpeechBurstStarted);
+                        }
+                    }
+                }
+                VadSignal::Silence => {
+                    self.budget.decay_speech_streak_only(dt);
+                    self.awaiting_resume_elapsed = self.awaiting_resume_elapsed.saturating_add(dt);
+                    if self.awaiting_resume_elapsed >= self.focus_config.post_break_idle_timeout() {
+                        self.awaiting_resume_elapsed = Duration::ZERO;
+                        self.break_kind = None;
+                        self.pause_elapsed = Duration::ZERO;
+                        self.focus_block_elapsed = Duration::ZERO;
+                        self.budget.reset_to_grace_period();
+                        if let Some(ev) = self.transition_to(SessionState::Paused) {
+                            events.push(ev);
+                        }
+                    }
+                }
+                VadSignal::Muted => unreachable!("handled above"),
+            }
+            return events;
+        }
+
         if !self.is_active() {
             return events;
         }
@@ -228,6 +438,15 @@ impl Session {
         // Rushknow neither drains budget nor triggers on its own spoken prompt.
         if vad == VadSignal::Muted {
             return events;
+        }
+
+        if self.focus_config.enabled
+            && matches!(
+                self.state,
+                SessionState::Listening | SessionState::Speaking | SessionState::Thinking
+            )
+        {
+            self.focus_block_elapsed = self.focus_block_elapsed.saturating_add(dt);
         }
 
         match vad {
@@ -319,12 +538,51 @@ impl Session {
                     }
                     NudgeTickOutcome::None => {}
                 },
-                SessionState::Idle | SessionState::Paused => {}
+                SessionState::Idle
+                | SessionState::Paused
+                | SessionState::OnBreak
+                | SessionState::AwaitingResume => {}
             },
             VadSignal::Muted => unreachable!("handled above"),
         }
 
         events
+    }
+
+    fn finish_break_cycle_if_long(&mut self) {
+        if self.break_kind == Some(BreakKind::Long) {
+            self.completed_blocks_in_cycle = 0;
+        }
+    }
+
+    fn begin_next_focus_block(&mut self, next_state: SessionState, events: &mut Vec<SessionEvent>) {
+        self.budget.reset_to_grace_period();
+        self.nudge_policy.reset();
+        self.clear_ephemeral_state();
+        self.focus_block_elapsed = Duration::ZERO;
+        self.focus_block_number = self.focus_block_number.saturating_add(1);
+        self.pause_elapsed = Duration::ZERO;
+        self.break_kind = None;
+        self.break_remaining = Duration::ZERO;
+        self.break_total = Duration::ZERO;
+        self.awaiting_resume_elapsed = Duration::ZERO;
+        if let Some(ev) = self.transition_to(next_state) {
+            events.push(ev);
+        }
+        events.push(SessionEvent::FocusBlockStarted {
+            block_number: self.focus_block_number,
+        });
+    }
+
+    fn reset_focus_state(&mut self) {
+        self.focus_block_elapsed = Duration::ZERO;
+        self.focus_block_number = 0;
+        self.completed_blocks_in_cycle = 0;
+        self.pause_elapsed = Duration::ZERO;
+        self.break_kind = None;
+        self.break_remaining = Duration::ZERO;
+        self.break_total = Duration::ZERO;
+        self.awaiting_resume_elapsed = Duration::ZERO;
     }
 
     fn clear_ephemeral_state(&mut self) {

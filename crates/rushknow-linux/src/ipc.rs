@@ -10,6 +10,7 @@ use std::time::Duration;
 pub enum IpcCommand {
     Toggle,
     Think(Option<u64>),
+    Break,
     Pause,
     Stop,
     Status,
@@ -22,6 +23,7 @@ impl IpcCommand {
             IpcCommand::Toggle => "toggle".to_string(),
             IpcCommand::Think(None) => "think".to_string(),
             IpcCommand::Think(Some(secs)) => format!("think {secs}"),
+            IpcCommand::Break => "break".to_string(),
             IpcCommand::Pause => "pause".to_string(),
             IpcCommand::Stop => "stop".to_string(),
             IpcCommand::Status => "status".to_string(),
@@ -42,6 +44,7 @@ impl IpcCommand {
                 }
                 _ => None,
             },
+            "break" if parts.next().is_none() => Some(Self::Break),
             "pause" if parts.next().is_none() => Some(Self::Pause),
             "stop" if parts.next().is_none() => Some(Self::Stop),
             "status" if parts.next().is_none() => Some(Self::Status),
@@ -192,6 +195,9 @@ mod tests {
         assert_eq!(IpcCommand::parse("think -5"), None);
         assert_eq!(IpcCommand::parse("think abc"), None);
         assert_eq!(IpcCommand::parse("think 10 extra"), None);
+        assert_eq!(IpcCommand::parse("break"), Some(IpcCommand::Break));
+        assert_eq!(IpcCommand::Break.format(), "break");
+        assert_eq!(IpcCommand::parse("break extra"), None);
         assert_eq!(IpcCommand::parse("pause"), Some(IpcCommand::Pause));
         assert_eq!(IpcCommand::parse("stop "), Some(IpcCommand::Stop));
         assert_eq!(IpcCommand::parse("status"), Some(IpcCommand::Status));

@@ -7,7 +7,10 @@ pub mod transcript;
 pub mod vad;
 
 pub use budget::PauseBudget;
-pub use config::{AppConfig, OverlayEdge, OverlayPosition, TranscriptionConfig};
+pub use config::{
+    AppConfig, BreakKind, DriftSensitivity, FocusConfig, FocusMode, OverlayEdge, OverlayPosition,
+    TranscriptionConfig,
+};
 pub use nudge::{NudgeEvent, NudgePolicy, NudgeTickOutcome, NudgeTone, SplitMix64, DEFAULT_SEED};
 pub use preset::{Preset, PresetConfig};
 pub use session::{Session, SessionEvent, SessionState};

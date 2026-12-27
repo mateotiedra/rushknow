@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::Application;
-use rushknow_core::config::{OverlayPosition, TranscriptionConfig};
+use rushknow_core::config::{BreakKind, OverlayPosition, TranscriptionConfig};
 use rushknow_core::preset::Preset;
 use rushknow_core::{NudgeTone, Session, SessionEvent, SessionState, VadSignal, DEFAULT_SEED};
 
@@ -52,6 +52,8 @@ enum CliCommand {
         /// Durée en secondes (par défaut selon le preset actif)
         seconds: Option<u64>,
     },
+    /// Démarre une pause de récupération immédiatement
+    Break,
     /// Met la session active en pause
     Pause,
     /// Arrête la session en cours
@@ -67,6 +69,7 @@ impl From<CliCommand> for IpcCommand {
         match value {
             CliCommand::Toggle => IpcCommand::Toggle,
             CliCommand::Think { seconds } => IpcCommand::Think(seconds),
+            CliCommand::Break => IpcCommand::Break,
             CliCommand::Pause => IpcCommand::Pause,
             CliCommand::Stop => IpcCommand::Stop,
             CliCommand::Status => IpcCommand::Status,
@@ -97,7 +100,7 @@ impl AppState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(DEFAULT_SEED);
-        let session = Session::new_with_seed(config.preset, runtime_seed);
+        let session = Session::new_with_focus(config.preset, runtime_seed, config.focus.clone());
         let player = NudgePlayer::new(Arc::clone(&mute_flag));
         let transcript = TranscriptController::new(&config.transcription);
 
@@ -156,11 +159,29 @@ impl AppState {
                 self.pause();
                 return;
             }
-            SessionState::Paused => {
+            SessionState::Paused
+            | SessionState::OnBreak
+            | SessionState::AwaitingResume => {
                 self.session.resume();
             }
         }
         self.refresh_overlay();
+    }
+
+    fn take_break(&mut self) {
+        self.player.stop();
+        self.session.start_break();
+        self.refresh_overlay();
+    }
+
+    fn toggle_break(&mut self) {
+        match self.session.state() {
+            SessionState::OnBreak | SessionState::AwaitingResume => {
+                self.session.resume();
+                self.refresh_overlay();
+            }
+            _ => self.take_break(),
+        }
     }
 
     fn think(&mut self, seconds: Option<u64>) {
@@ -237,38 +258,7 @@ impl AppState {
     }
 
     fn status_text(&self) -> String {
-        let state = match self.session.state() {
-            SessionState::Idle => "idle",
-            SessionState::Listening => "listening",
-            SessionState::Speaking => "speaking",
-            SessionState::Thinking => "thinking",
-            SessionState::Nudging => "nudging",
-            SessionState::Paused => "paused",
-        };
-        let remaining = self.session.remaining_budget().as_secs_f64();
-        let ratio = (self.session.fill_ratio() * 100.0).round() as u32;
-        let transcript = if self.config.transcription.is_ready() {
-            "on"
-        } else {
-            "off"
-        };
-        let mut line = format!(
-            "state={state} preset={} budget={remaining:.1}s ({ratio}%)",
-            self.session.preset().label(),
-        );
-        let reserve = self.session.thinking_reserve().as_secs_f64();
-        if reserve > 0.0 {
-            line.push_str(&format!(" reserve={reserve:.1}s"));
-        }
-        if self.session.state() == SessionState::Thinking {
-            let think_secs = self.session.thinking_remaining().as_secs_f64().ceil() as u64;
-            line.push_str(&format!(" think={think_secs}s"));
-        }
-        line.push_str(&format!(
-            " nudges={} transcript={transcript}",
-            self.session.nudge_count()
-        ));
-        line
+        format_session_status(&self.session, self.config.transcription.is_ready())
     }
 
     fn tick(&mut self) {
@@ -312,9 +302,27 @@ impl AppState {
                     _ => {}
                 }
             }
+        } else if self.session.state() == SessionState::AwaitingResume {
+            let (signal, session_dt) = match self.vad.poll_with_barge_in() {
+                VadPollOutcome::Normal(signal, _) => (signal, dt),
+                VadPollOutcome::Muted => (VadSignal::Muted, dt),
+                VadPollOutcome::BargeIn {
+                    confirmed_duration, ..
+                } => {
+                    self.player.stop();
+                    (VadSignal::Speech, dt.max(confirmed_duration))
+                }
+            };
+            let _ = self.session.tick(session_dt, signal);
         } else {
-            // Drain any stale audio while idle or paused without running transitions.
+            // Drain any stale audio while idle, paused, or on break without running VAD transitions.
             let _ = self.vad.poll_with_barge_in();
+            if matches!(
+                self.session.state(),
+                SessionState::Paused | SessionState::OnBreak
+            ) {
+                let _ = self.session.tick(dt, VadSignal::Muted);
+            }
         }
 
         self.refresh_overlay();
@@ -342,6 +350,52 @@ impl AppState {
             }
         }
     }
+}
+
+fn format_session_status(session: &Session, transcript_ready: bool) -> String {
+    let state = match session.state() {
+        SessionState::Idle => "idle",
+        SessionState::Listening => "listening",
+        SessionState::Speaking => "speaking",
+        SessionState::Thinking => "thinking",
+        SessionState::Nudging => "nudging",
+        SessionState::Paused => "paused",
+        SessionState::OnBreak => "on_break",
+        SessionState::AwaitingResume => "awaiting_resume",
+    };
+    let remaining = session.remaining_budget().as_secs_f64();
+    let ratio = (session.fill_ratio() * 100.0).round() as u32;
+    let transcript = if transcript_ready { "on" } else { "off" };
+    let mut line = format!(
+        "state={state} preset={} budget={remaining:.1}s ({ratio}%)",
+        session.preset().label(),
+    );
+    let reserve = session.thinking_reserve().as_secs_f64();
+    if reserve > 0.0 {
+        line.push_str(&format!(" reserve={reserve:.1}s"));
+    }
+    if session.state() == SessionState::Thinking {
+        let think_secs = session.thinking_remaining().as_secs_f64().ceil() as u64;
+        line.push_str(&format!(" think={think_secs}s"));
+    }
+    if session.focus_config().enabled && session.focus_block_number() > 0 {
+        let block = session.focus_block_number();
+        let elapsed_secs = session.focus_block_elapsed().as_secs();
+        line.push_str(&format!(" block={block} block_elapsed={elapsed_secs}s"));
+    }
+    if session.state() == SessionState::OnBreak {
+        let kind = match session.break_kind() {
+            Some(BreakKind::Long) => "long",
+            _ => "short",
+        };
+        let break_secs = session.break_remaining().as_secs_f64().ceil() as u64;
+        line.push_str(&format!(" break={kind}:{break_secs}s"));
+    }
+    line.push_str(&format!(
+        " nudges={} transcript={transcript}",
+        session.nudge_count()
+    ));
+    line
 }
 
 fn build_diagnostics(aec: &AecStatus, mic_name: String) -> AudioDiagnostics {
@@ -425,6 +479,10 @@ fn main() -> std::process::ExitCode {
         let on_think: Rc<dyn Fn()> = {
             let state = Rc::clone(&state_for_activate);
             Rc::new(move || state.borrow_mut().think(None))
+        };
+        let on_break: Rc<dyn Fn()> = {
+            let state = Rc::clone(&state_for_activate);
+            Rc::new(move || state.borrow_mut().toggle_break())
         };
         let on_stop: Rc<dyn Fn()> = {
             let state = Rc::clone(&state_for_activate);
@@ -538,6 +596,7 @@ fn main() -> std::process::ExitCode {
             OverlayCallbacks {
                 on_toggle,
                 on_think,
+                on_break,
                 on_maximize,
                 on_quit,
                 on_position_changed,
@@ -586,6 +645,10 @@ fn main() -> std::process::ExitCode {
                         }
                         IpcCommand::Think(secs) => {
                             s.think(secs);
+                            s.status_text()
+                        }
+                        IpcCommand::Break => {
+                            s.take_break();
                             s.status_text()
                         }
                         IpcCommand::Pause => {
@@ -640,5 +703,32 @@ mod tests {
             IpcCommand::from(cli_secs.command.unwrap()),
             IpcCommand::Think(Some(90))
         );
+    }
+
+    #[test]
+    fn cli_parses_break_subcommand() {
+        let cli = Cli::try_parse_from(["rushknow", "break"]).expect("break should parse");
+        assert_eq!(IpcCommand::from(cli.command.unwrap()), IpcCommand::Break);
+    }
+
+    #[test]
+    fn status_reports_focus_block_and_break_state() {
+        let mut session = Session::new(Preset::Normal);
+        assert!(format_session_status(&session, false).starts_with("state=idle "));
+
+        session.start();
+        session.tick(Duration::from_secs(90), VadSignal::Speech);
+        let active = format_session_status(&session, true);
+        assert!(active.contains("block=1"));
+        assert!(active.contains("block_elapsed=90s"));
+
+        session.start_break();
+        let on_break = format_session_status(&session, true);
+        assert!(on_break.contains("state=on_break"));
+        assert!(on_break.contains("break=short:300s"));
+
+        session.tick(Duration::from_secs(300), VadSignal::Silence);
+        let awaiting = format_session_status(&session, true);
+        assert!(awaiting.contains("state=awaiting_resume"));
     }
 }

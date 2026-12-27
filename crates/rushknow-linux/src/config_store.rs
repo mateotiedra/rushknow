@@ -98,7 +98,9 @@ pub fn save_to_path(path: &Path, cfg: &AppConfig) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rushknow_core::config::{OverlayEdge, OverlayPosition, TranscriptionConfig};
+    use rushknow_core::config::{
+        DriftSensitivity, FocusConfig, FocusMode, OverlayEdge, OverlayPosition, TranscriptionConfig,
+    };
     use rushknow_core::preset::Preset;
 
     #[test]
@@ -125,6 +127,22 @@ mod tests {
                 keyterms: "PipeWire, Rust".to_string(),
                 output_dir: Some("~/notes".to_string()),
             },
+            focus: FocusConfig {
+                enabled: false,
+                mode: FocusMode::Fixed,
+                min_block_mins: 15,
+                target_block_mins: 25,
+                max_block_mins: 45,
+                short_break_ratio: 0.25,
+                short_break_min_mins: 4,
+                short_break_max_mins: 12,
+                fixed_short_break_mins: 6,
+                long_break_mins: 20,
+                blocks_before_long_break: 4,
+                snooze_mins: 7,
+                post_break_idle_mins: 8,
+                drift_sensitivity: DriftSensitivity::Sensitive,
+            },
         };
 
         save_to_path(&path, &cfg).expect("save should succeed");
@@ -134,6 +152,7 @@ mod tests {
         assert_eq!(loaded.overlay_position.edge, OverlayEdge::Right);
         assert!((loaded.overlay_position.offset - 0.25).abs() < f64::EPSILON);
         assert_eq!(loaded.transcription, cfg.transcription);
+        assert_eq!(loaded.focus, cfg.focus);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -157,6 +176,8 @@ mod tests {
         assert_eq!(loaded.transcription, TranscriptionConfig::default());
         assert_eq!(loaded.transcription.language, "fr");
         assert_eq!(loaded.transcription.normalized_language(), Some("fr"));
+        assert_eq!(loaded.focus, FocusConfig::default());
+        assert!(loaded.focus.enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }
