@@ -212,11 +212,7 @@ impl AppState {
 
     fn refresh_overlay(&self) {
         if let Some(overlay) = &self.overlay {
-            overlay.update(
-                self.session.state(),
-                self.session.fill_ratio(),
-                self.session.remaining_budget().as_secs_f64(),
-            );
+            overlay.update(self.session.state(), self.session.fill_ratio());
         }
     }
 }

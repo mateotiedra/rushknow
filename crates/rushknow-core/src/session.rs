@@ -174,10 +174,13 @@ impl Session {
             }
             VadSignal::Silence => match self.state {
                 SessionState::Speaking => {
-                    if let Some(ev) = self.transition_to(SessionState::Listening) {
-                        events.push(ev);
+                    let depleted = self.budget.record_silence(dt);
+                    if self.budget.speech_streak().is_zero() {
+                        if let Some(ev) = self.transition_to(SessionState::Listening) {
+                            events.push(ev);
+                        }
                     }
-                    if self.budget.record_silence(dt) {
+                    if depleted {
                         if let Some(ev) = self.transition_to(SessionState::Nudging) {
                             events.push(ev);
                         }

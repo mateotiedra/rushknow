@@ -20,8 +20,8 @@ const FALLBACK_SCREEN_H: f64 = 1080.0;
 // Approximate rendered pill dimensions used for edge alignment and preview sizing
 // before a widget has been allocated in a given orientation.
 const VERTICAL_PILL_W: f64 = 68.0;
-const VERTICAL_PILL_H: f64 = 312.0;
-const HORIZONTAL_PILL_W: f64 = 352.0;
+const VERTICAL_PILL_H: f64 = 294.0;
+const HORIZONTAL_PILL_W: f64 = 326.0;
 const HORIZONTAL_PILL_H: f64 = 52.0;
 
 #[derive(Clone)]
@@ -108,7 +108,6 @@ pub struct OverlayWindow {
     container: GtkBox,
     state_label: Label,
     budget_bar: ProgressBar,
-    budget_label: Label,
     toggle_btn: Button,
     stop_btn: Button,
 }
@@ -162,10 +161,6 @@ impl OverlayWindow {
         budget_bar.add_css_class("rushknow-budget");
         configure_budget_bar(&budget_bar, initial_position.edge);
         container.append(&budget_bar);
-
-        let budget_label = Label::new(Some("0s"));
-        budget_label.add_css_class("rushknow-budget-label");
-        container.append(&budget_label);
 
         let toggle_btn = Button::with_label("▶");
         toggle_btn.add_css_class("rushknow-btn");
@@ -316,13 +311,12 @@ impl OverlayWindow {
             container,
             state_label,
             budget_bar,
-            budget_label,
             toggle_btn,
             stop_btn,
         }
     }
 
-    pub fn update(&self, state: SessionState, budget_ratio: f64, remaining_secs: f64) {
+    pub fn update(&self, state: SessionState, budget_ratio: f64) {
         for class in [
             "state-idle",
             "state-listening",
@@ -348,8 +342,6 @@ impl OverlayWindow {
 
         let clamped = budget_ratio.clamp(0.0, 1.0);
         self.budget_bar.set_fraction(clamped);
-        let secs = remaining_secs.max(0.0).ceil() as u64;
-        self.budget_label.set_text(&format!("{secs}s"));
     }
 
     pub fn present(&self) {

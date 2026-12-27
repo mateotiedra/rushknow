@@ -12,6 +12,7 @@ pub struct PauseBudget {
     config: PresetConfig,
     remaining: Duration,
     speech_streak: Duration,
+    silence_gap: Duration,
     in_speech_burst: bool,
 }
 
@@ -23,6 +24,7 @@ impl PauseBudget {
             config,
             remaining: initial,
             speech_streak: Duration::ZERO,
+            silence_gap: Duration::ZERO,
             in_speech_burst: false,
         }
     }
@@ -75,6 +77,7 @@ impl PauseBudget {
     /// Clears the continuous speech warmup streak without altering remaining budget.
     pub fn reset_speech_streak(&mut self) {
         self.speech_streak = Duration::ZERO;
+        self.silence_gap = Duration::ZERO;
         self.in_speech_burst = false;
     }
 
@@ -89,6 +92,8 @@ impl PauseBudget {
         if dt.is_zero() {
             return self.in_speech_burst;
         }
+
+        self.silence_gap = Duration::ZERO;
 
         if self.in_speech_burst {
             self.speech_streak = self.speech_streak.saturating_add(dt);
@@ -109,11 +114,27 @@ impl PauseBudget {
         false
     }
 
-    /// Records `dt` of silence, resetting the speech streak and draining remaining budget.
+    /// Records `dt` of silence, allowing brief pauses up to `pause_tolerance`
+    /// while a speech streak is active before resetting the streak and draining
+    /// the remaining budget by any excess silence.
     ///
     /// Returns `true` when the budget is depleted.
     pub fn record_silence(&mut self, dt: Duration) -> bool {
-        self.reset_speech_streak();
+        if dt.is_zero() {
+            return self.is_depleted();
+        }
+
+        if !self.speech_streak.is_zero() {
+            self.silence_gap = self.silence_gap.saturating_add(dt);
+            if self.silence_gap <= self.config.pause_tolerance {
+                return false;
+            }
+            let excess = self.silence_gap.saturating_sub(self.config.pause_tolerance);
+            self.reset_speech_streak();
+            self.remaining = self.remaining.saturating_sub(excess);
+            return self.is_depleted();
+        }
+
         self.remaining = self.remaining.saturating_sub(dt);
         self.is_depleted()
     }

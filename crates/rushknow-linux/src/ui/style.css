@@ -88,13 +88,6 @@ window.rushknow-drag-canvas {
     color: #e6e9f2;
 }
 
-.rushknow-budget-label {
-    font-size: 10px;
-    font-weight: 500;
-    color: rgba(230, 233, 242, 0.72);
-    font-variant-numeric: tabular-nums;
-}
-
 .rushknow-budget trough {
     background-color: rgba(255, 255, 255, 0.12);
     border-radius: 999px;

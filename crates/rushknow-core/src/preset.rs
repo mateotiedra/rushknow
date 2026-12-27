@@ -29,27 +29,30 @@ impl Preset {
     pub const fn config(self) -> PresetConfig {
         match self {
             Preset::Strict => PresetConfig {
-                grace_period: Duration::from_secs(6),
+                grace_period: Duration::from_secs(10),
                 warmup_threshold: Duration::from_secs(2),
+                pause_tolerance: Duration::from_millis(600),
                 fill_rate: 0.25,
-                max_budget: Duration::from_secs(18),
+                max_budget: Duration::from_secs(10),
                 recovery_floor: Duration::from_secs(2),
                 nudge_interval: Duration::from_secs(8),
             },
             Preset::Normal => PresetConfig {
-                grace_period: Duration::from_secs(10),
+                grace_period: Duration::from_secs(12),
                 warmup_threshold: Duration::from_millis(1500),
+                pause_tolerance: Duration::from_millis(800),
                 fill_rate: 1.0 / 3.0,
-                max_budget: Duration::from_secs(25),
+                max_budget: Duration::from_secs(12),
                 recovery_floor: Duration::from_secs(3),
                 nudge_interval: Duration::from_secs(12),
             },
             Preset::Souple => PresetConfig {
                 grace_period: Duration::from_secs(15),
                 warmup_threshold: Duration::from_secs(1),
+                pause_tolerance: Duration::from_millis(1000),
                 fill_rate: 0.5,
-                max_budget: Duration::from_secs(35),
-                recovery_floor: Duration::from_secs(5),
+                max_budget: Duration::from_secs(15),
+                recovery_floor: Duration::from_secs(4),
                 nudge_interval: Duration::from_secs(18),
             },
         }
@@ -63,6 +66,9 @@ pub struct PresetConfig {
     pub grace_period: Duration,
     /// Minimum continuous speech required to count as a speech burst and refill the budget.
     pub warmup_threshold: Duration,
+    /// Maximum duration of silence tolerated between words or sentences without
+    /// breaking the speech streak or draining the budget.
+    pub pause_tolerance: Duration,
     /// Seconds of pause budget earned per second of speech during a speech burst.
     pub fill_rate: f64,
     /// Maximum pause budget allowance.
