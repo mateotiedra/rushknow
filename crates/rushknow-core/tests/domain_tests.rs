@@ -1181,3 +1181,29 @@ fn break_expiry_enters_awaiting_resume_without_nudges_and_resumes_or_pauses_on_t
         session.preset_config().grace_period
     );
 }
+
+#[test]
+fn disabling_focus_blocks_mid_session_reverts_to_unbounded_revision() {
+    use rushknow_core::FocusConfig;
+
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+    session.tick(secs(120), VadSignal::Speech);
+    assert_eq!(session.focus_block_number(), 1);
+    assert_eq!(session.focus_block_elapsed(), secs(120));
+
+    let disabled = FocusConfig {
+        enabled: false,
+        ..FocusConfig::default()
+    };
+    session.set_focus_config(disabled);
+    assert!(!session.focus_config().enabled);
+    assert_eq!(session.focus_block_number(), 0);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(session.focus_block_progress(), 0.0);
+
+    session.tick(secs(60), VadSignal::Speech);
+    assert_eq!(session.focus_block_number(), 0);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(session.focus_block_progress(), 0.0);
+}
