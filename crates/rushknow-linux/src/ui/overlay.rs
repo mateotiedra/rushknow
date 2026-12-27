@@ -13,7 +13,9 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use rushknow_core::config::{OverlayEdge, OverlayPosition};
 use rushknow_core::session::SessionState;
 
-use super::{apply_session_state_class, session_ui_state};
+use super::{
+    apply_momentum_class, apply_session_state_class, momentum_css_class, session_ui_state,
+};
 
 const EDGE_MARGIN: i32 = 12;
 const FALLBACK_SCREEN_W: f64 = 1920.0;
@@ -332,9 +334,13 @@ impl OverlayWindow {
         }
     }
 
-    pub fn update(&self, state: SessionState) {
+    pub fn update(&self, state: SessionState, burst_momentum: f64, in_speech_burst: bool) {
         let meta = session_ui_state(state);
         apply_session_state_class(&self.container, meta.css_class);
+        apply_momentum_class(
+            &self.container,
+            momentum_css_class(state, burst_momentum, in_speech_burst),
+        );
         self.state_label.set_text(meta.label);
         self.toggle_btn.set_label(meta.compact_toggle_icon);
     }

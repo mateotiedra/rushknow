@@ -16,7 +16,10 @@ use rushknow_core::config::{
 use rushknow_core::preset::Preset;
 use rushknow_core::session::SessionState;
 
-use super::{apply_session_state_class, session_ui_state, TranscriptIndicatorState};
+use super::{
+    apply_momentum_class, apply_session_state_class, momentum_css_class, session_ui_state,
+    TranscriptIndicatorState,
+};
 use crate::transcript::client::check_server_connection;
 use crate::transcript::default_transcripts_dir;
 
@@ -303,9 +306,19 @@ impl SettingsWindow {
         }
     }
 
-    pub fn update_session(&self, state: SessionState, budget_ratio: f64) {
+    pub fn update_session(
+        &self,
+        state: SessionState,
+        budget_ratio: f64,
+        burst_momentum: f64,
+        in_speech_burst: bool,
+    ) {
         let meta = session_ui_state(state);
         apply_session_state_class(&self.session_card, meta.css_class);
+        apply_momentum_class(
+            &self.session_card,
+            momentum_css_class(state, burst_momentum, in_speech_burst),
+        );
         self.state_label.set_text(meta.label);
         self.toggle_btn.set_label(meta.menu_toggle_label);
         self.stop_btn.set_sensitive(meta.stop_enabled);
@@ -613,13 +626,13 @@ fn set_status(label: &Label, text: &str, is_error: bool) {
 fn preset_description(preset: Preset) -> &'static str {
     match preset {
         Preset::Strict => {
-            "Strict : délai de grâce court, recharge lente, relances fréquentes."
+            "Strict : 5 s de parole continue pour remplir, plafond 15 s, relances fréquentes."
         }
         Preset::Normal => {
-            "Normal : équilibre recommandé entre fluidité de parole et vigilance."
+            "Normal : 4 s de parole continue pour remplir, plafond 20 s, équilibre recommandé."
         }
         Preset::Souple => {
-            "Souple : délai de grâce généreux, recharge rapide, relances espacées."
+            "Souple : 3 s de parole continue pour remplir, plafond 25 s, relances espacées."
         }
     }
 }

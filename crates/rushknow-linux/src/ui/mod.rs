@@ -15,6 +15,12 @@ const SESSION_STATE_CLASSES: [&str; 5] = [
     "state-paused",
 ];
 
+const MOMENTUM_CLASSES: [&str; 3] = [
+    "momentum-warming",
+    "momentum-building",
+    "momentum-surge",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptIndicatorState {
     Disabled,
@@ -100,6 +106,38 @@ pub fn apply_session_state_class(widget: &impl WidgetExt, target_class: &str) {
     }
     if !widget.has_css_class(target_class) {
         widget.add_css_class(target_class);
+    }
+}
+
+/// Maps the current speaking momentum to a CSS class for visual feedback.
+pub fn momentum_css_class(
+    state: SessionState,
+    burst_momentum: f64,
+    in_speech_burst: bool,
+) -> Option<&'static str> {
+    if state != SessionState::Speaking || burst_momentum <= 0.0 {
+        return None;
+    }
+    if !in_speech_burst {
+        return Some("momentum-warming");
+    }
+    if burst_momentum >= 0.75 {
+        return Some("momentum-surge");
+    }
+    Some("momentum-building")
+}
+
+/// Applies `target_class` idempotently so periodic ticks do not restart CSS transitions.
+pub fn apply_momentum_class(widget: &impl WidgetExt, target_class: Option<&str>) {
+    for class in MOMENTUM_CLASSES {
+        if target_class != Some(class) && widget.has_css_class(class) {
+            widget.remove_css_class(class);
+        }
+    }
+    if let Some(class) = target_class {
+        if !widget.has_css_class(class) {
+            widget.add_css_class(class);
+        }
     }
 }
 
@@ -199,5 +237,28 @@ mod tests {
         assert_eq!(paused.compact_toggle_icon, "▶");
         assert_eq!(paused.menu_toggle_label, "▶ Reprendre");
         assert!(paused.stop_enabled);
+    }
+
+    #[test]
+    fn momentum_css_class_maps_phases() {
+        assert_eq!(momentum_css_class(SessionState::Idle, 0.5, true), None);
+        assert_eq!(momentum_css_class(SessionState::Listening, 0.5, true), None);
+        assert_eq!(momentum_css_class(SessionState::Speaking, 0.0, false), None);
+        assert_eq!(
+            momentum_css_class(SessionState::Speaking, 0.2, false),
+            Some("momentum-warming")
+        );
+        assert_eq!(
+            momentum_css_class(SessionState::Speaking, 0.4, true),
+            Some("momentum-building")
+        );
+        assert_eq!(
+            momentum_css_class(SessionState::Speaking, 0.75, true),
+            Some("momentum-surge")
+        );
+        assert_eq!(
+            momentum_css_class(SessionState::Speaking, 1.0, true),
+            Some("momentum-surge")
+        );
     }
 }

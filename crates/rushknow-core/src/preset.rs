@@ -29,29 +29,35 @@ impl Preset {
     pub const fn config(self) -> PresetConfig {
         match self {
             Preset::Strict => PresetConfig {
-                grace_period: Duration::from_secs(10),
-                warmup_threshold: Duration::from_millis(1200),
-                pause_tolerance: Duration::from_millis(600),
-                fill_rate: 1.0,
-                max_budget: Duration::from_secs(10),
+                grace_period: Duration::from_secs(15),
+                warmup_threshold: Duration::from_millis(1500),
+                full_burst_duration: Duration::from_secs(5),
+                curve_steepness: 4.0,
+                pause_tolerance: Duration::from_millis(450),
+                streak_decay_rate: 2.0,
+                max_budget: Duration::from_secs(15),
                 recovery_floor: Duration::from_secs(2),
                 nudge_interval: Duration::from_secs(8),
             },
             Preset::Normal => PresetConfig {
-                grace_period: Duration::from_secs(12),
-                warmup_threshold: Duration::from_millis(800),
-                pause_tolerance: Duration::from_millis(800),
-                fill_rate: 1.5,
-                max_budget: Duration::from_secs(12),
+                grace_period: Duration::from_secs(20),
+                warmup_threshold: Duration::from_millis(1200),
+                full_burst_duration: Duration::from_secs(4),
+                curve_steepness: 4.0,
+                pause_tolerance: Duration::from_millis(600),
+                streak_decay_rate: 1.5,
+                max_budget: Duration::from_secs(20),
                 recovery_floor: Duration::from_secs(3),
                 nudge_interval: Duration::from_secs(12),
             },
             Preset::Souple => PresetConfig {
-                grace_period: Duration::from_secs(15),
-                warmup_threshold: Duration::from_millis(500),
-                pause_tolerance: Duration::from_millis(1000),
-                fill_rate: 2.5,
-                max_budget: Duration::from_secs(15),
+                grace_period: Duration::from_secs(25),
+                warmup_threshold: Duration::from_millis(800),
+                full_burst_duration: Duration::from_secs(3),
+                curve_steepness: 3.5,
+                pause_tolerance: Duration::from_millis(800),
+                streak_decay_rate: 1.0,
+                max_budget: Duration::from_secs(25),
                 recovery_floor: Duration::from_secs(4),
                 nudge_interval: Duration::from_secs(18),
             },
@@ -66,14 +72,21 @@ pub struct PresetConfig {
     pub grace_period: Duration,
     /// Minimum continuous speech required to count as a speech burst and refill the budget.
     pub warmup_threshold: Duration,
+    /// Total continuous speech duration (including `warmup_threshold`) required to refill
+    /// the budget from 0% to 100% (`max_budget`).
+    pub full_burst_duration: Duration,
+    /// Exponential steepness parameter `k > 0` for the normalized cumulative curve
+    /// `F(u) = (exp(k * u) - 1) / (exp(k) - 1)`.
+    pub curve_steepness: f64,
     /// Maximum duration of silence tolerated between words or sentences without
     /// breaking the speech streak or draining the budget.
     pub pause_tolerance: Duration,
-    /// Seconds of pause budget earned per second of speech during a speech burst.
-    pub fill_rate: f64,
+    /// Multiplier controlling how fast `speech_streak` recedes during micro-silences
+    /// within `pause_tolerance` to prevent filler-word chaining.
+    pub streak_decay_rate: f64,
     /// Maximum pause budget allowance.
     pub max_budget: Duration,
-    /// Minimum pause budget restored when speech resumes after a nudge.
+    /// Minimum pause budget restored when a speech burst begins after a nudge.
     pub recovery_floor: Duration,
     /// Interval between repeated nudges until speech resumes or the session pauses or stops.
     pub nudge_interval: Duration,

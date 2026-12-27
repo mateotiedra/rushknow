@@ -35,6 +35,20 @@ window.rushknow-overlay-window.background {
     border-color: rgba(74, 222, 128, 0.65);
 }
 
+.rushknow-overlay.state-speaking.momentum-warming {
+    border-color: rgba(163, 230, 53, 0.55);
+}
+
+.rushknow-overlay.state-speaking.momentum-building {
+    border-color: rgba(74, 222, 128, 0.75);
+}
+
+.rushknow-overlay.state-speaking.momentum-surge {
+    opacity: 0.85;
+    border-color: rgba(34, 197, 94, 0.95);
+    box-shadow: 0 0 10px rgba(34, 197, 94, 0.35);
+}
+
 .rushknow-overlay.state-nudging {
     background-color: rgba(45, 20, 28, 0.92);
     border-color: rgba(247, 118, 142, 0.9);
@@ -112,6 +126,18 @@ window.rushknow-drag-canvas.background {
     background-color: #4ade80;
 }
 
+.state-speaking.momentum-warming .rushknow-state-dot {
+    background-color: #a3e635;
+}
+
+.state-speaking.momentum-building .rushknow-state-dot {
+    background-color: #4ade80;
+}
+
+.state-speaking.momentum-surge .rushknow-state-dot {
+    background-color: #22c55e;
+}
+
 .state-nudging .rushknow-state-dot {
     background-color: #f7768e;
 }
@@ -142,6 +168,18 @@ window.rushknow-drag-canvas.background {
 
 .state-speaking .rushknow-budget progress {
     background-color: #4ade80;
+}
+
+.state-speaking.momentum-warming .rushknow-budget progress {
+    background-color: #a3e635;
+}
+
+.state-speaking.momentum-building .rushknow-budget progress {
+    background-color: #4ade80;
+}
+
+.state-speaking.momentum-surge .rushknow-budget progress {
+    background-color: #22c55e;
 }
 
 .state-nudging .rushknow-budget progress {
@@ -199,6 +237,19 @@ window.rushknow-drag-canvas.background {
 
 .rushknow-session-card.state-nudging {
     border-color: rgba(247, 118, 142, 0.75);
+}
+
+.rushknow-session-card.state-speaking.momentum-warming {
+    border-color: rgba(163, 230, 53, 0.55);
+}
+
+.rushknow-session-card.state-speaking.momentum-building {
+    border-color: rgba(74, 222, 128, 0.75);
+}
+
+.rushknow-session-card.state-speaking.momentum-surge {
+    border-color: rgba(34, 197, 94, 0.95);
+    box-shadow: 0 0 10px rgba(34, 197, 94, 0.25);
 }
 
 /* Settings window */

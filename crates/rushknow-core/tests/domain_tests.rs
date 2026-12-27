@@ -43,11 +43,14 @@ fn preset_ordering_and_normal_defaults() {
     assert!(strict.warmup_threshold > normal.warmup_threshold);
     assert!(normal.warmup_threshold > souple.warmup_threshold);
 
+    assert!(strict.full_burst_duration > normal.full_burst_duration);
+    assert!(normal.full_burst_duration > souple.full_burst_duration);
+
     assert!(strict.pause_tolerance < normal.pause_tolerance);
     assert!(normal.pause_tolerance < souple.pause_tolerance);
 
-    assert!(strict.fill_rate < normal.fill_rate);
-    assert!(normal.fill_rate < souple.fill_rate);
+    assert!(strict.streak_decay_rate > normal.streak_decay_rate);
+    assert!(normal.streak_decay_rate > souple.streak_decay_rate);
 
     assert!(strict.max_budget < normal.max_budget);
     assert!(normal.max_budget < souple.max_budget);
@@ -62,11 +65,13 @@ fn preset_ordering_and_normal_defaults() {
     assert_eq!(normal.grace_period, normal.max_budget);
     assert_eq!(souple.grace_period, souple.max_budget);
 
-    assert_eq!(normal.grace_period, secs(12));
-    assert_eq!(normal.warmup_threshold, ms(800));
-    assert_eq!(normal.pause_tolerance, ms(800));
-    assert!((normal.fill_rate - 1.5).abs() < f64::EPSILON);
-    assert_eq!(normal.max_budget, secs(12));
+    assert_eq!(normal.grace_period, secs(20));
+    assert_eq!(normal.warmup_threshold, ms(1200));
+    assert_eq!(normal.full_burst_duration, secs(4));
+    assert!((normal.curve_steepness - 4.0).abs() < f64::EPSILON);
+    assert_eq!(normal.pause_tolerance, ms(600));
+    assert!((normal.streak_decay_rate - 1.5).abs() < f64::EPSILON);
+    assert_eq!(normal.max_budget, secs(20));
     assert_eq!(normal.recovery_floor, secs(3));
     assert_eq!(normal.nudge_interval, secs(12));
 }
@@ -99,47 +104,66 @@ fn isolated_words_below_warmup_do_not_refill_budget() {
     let mut session = Session::new(Preset::Normal);
     session.start();
 
-    // Drain 2s of grace period so there is headroom to detect any accidental refill.
-    session.tick(secs(2), VadSignal::Silence);
+    // Drain 4s of grace period (20s -> 16s) so there is headroom to detect any accidental refill.
+    session.tick(secs(4), VadSignal::Silence);
     let before = session.remaining_budget();
-    assert_eq!(before, secs(10));
+    assert_eq!(before, secs(16));
 
-    // Speak for 500ms (below 800ms warmup threshold), then go silent for 1.3s
-    // (0.8s pause tolerance + 0.5s excess drain).
+    // Speak for 500ms (below 1200ms warmup threshold), then go silent for 1.1s
+    // (0.6s pause tolerance + 0.5s excess drain).
     let speech_events = session.tick(ms(500), VadSignal::Speech);
     assert!(!speech_events.contains(&SessionEvent::SpeechBurstStarted));
     assert_eq!(session.remaining_budget(), before);
     assert!(!session.budget().is_in_speech_burst());
 
-    session.tick(ms(1300), VadSignal::Silence);
-    assert_eq!(session.remaining_budget(), ms(9500));
+    session.tick(ms(1100), VadSignal::Silence);
+    assert_eq!(session.remaining_budget(), ms(15500));
     assert_eq!(session.budget().speech_streak(), Duration::ZERO);
 
     // Another short word (700ms) still must not refill.
     let speech_events = session.tick(ms(700), VadSignal::Speech);
     assert!(!speech_events.contains(&SessionEvent::SpeechBurstStarted));
-    assert_eq!(session.remaining_budget(), ms(9500));
+    assert_eq!(session.remaining_budget(), ms(15500));
 }
 
 #[test]
-fn sustained_speech_burst_refills_proportionally_and_caps() {
+fn exponential_speech_burst_refills_convexly_and_reaches_max_at_full_burst_duration() {
     let cfg = Preset::Normal.config();
-    let mut budget = PauseBudget::new(cfg);
 
-    // Drain 7s from full budget (12s) so remaining = 5s.
-    budget.record_silence(secs(7));
-    assert_eq!(budget.remaining(), secs(5));
+    // Single 4s call from depleted budget reaches 100% (max_budget = 20s).
+    let mut single = PauseBudget::new(cfg);
+    single.record_silence(cfg.max_budget);
+    assert!(single.is_depleted());
+    assert!(single.record_speech(cfg.full_burst_duration));
+    assert!(single.is_in_speech_burst());
+    assert_eq!(single.remaining(), cfg.max_budget);
+    assert!((single.fill_ratio() - 1.0).abs() < 1e-6);
+    assert!((single.burst_momentum() - 1.0).abs() < 1e-6);
 
-    // Cross the 800ms warmup with a 2.8s continuous speech burst:
-    // excess beyond warmup = 2.0s, gain = 2.0 * 1.5 = 3.0s -> remaining = 8.0s.
-    assert!(budget.record_speech(ms(2800)));
-    assert!(budget.is_in_speech_burst());
-    assert!((budget.remaining().as_secs_f64() - 8.0).abs() < 1e-3);
+    // 40 ticks of 100ms reach the same ceiling (tick-rate independence).
+    let mut stepped = PauseBudget::new(cfg);
+    stepped.record_silence(cfg.max_budget);
+    let mut at_warmup = Duration::ZERO;
+    let mut at_early = Duration::ZERO;
+    let mut at_three_secs = Duration::ZERO;
+    for i in 1..=40 {
+        stepped.record_speech(ms(100));
+        match i {
+            12 => at_warmup = stepped.remaining(),
+            22 => at_early = stepped.remaining(),
+            30 => at_three_secs = stepped.remaining(),
+            _ => {}
+        }
+    }
+    assert!((stepped.remaining().as_secs_f64() - cfg.max_budget.as_secs_f64()).abs() < 1e-3);
 
-    // Continued speech fills further and caps at max_budget (12s).
-    assert!(budget.record_speech(secs(10)));
-    assert_eq!(budget.remaining(), cfg.max_budget);
-    assert!((budget.fill_ratio() - 1.0).abs() < 1e-6);
+    // Convexity: gain in the last 1s (3s..4s) is much greater than gain in 1.2s..2.2s.
+    let early_gain = at_early.saturating_sub(at_warmup).as_secs_f64();
+    let late_gain = stepped
+        .remaining()
+        .saturating_sub(at_three_secs)
+        .as_secs_f64();
+    assert!(late_gain > early_gain * 3.0);
 }
 
 #[test]
@@ -147,7 +171,7 @@ fn session_emits_speech_burst_started_once_per_burst() {
     let mut session = Session::new(Preset::Normal);
     session.start();
 
-    let e1 = session.tick(ms(500), VadSignal::Speech);
+    let e1 = session.tick(ms(600), VadSignal::Speech);
     assert_eq!(
         e1,
         vec![SessionEvent::StateChanged {
@@ -156,16 +180,16 @@ fn session_emits_speech_burst_started_once_per_burst() {
         }]
     );
 
-    let e2 = session.tick(ms(400), VadSignal::Speech);
+    let e2 = session.tick(ms(700), VadSignal::Speech);
     assert_eq!(e2, vec![SessionEvent::SpeechBurstStarted]);
 
     // Staying in the same burst does not re-emit SpeechBurstStarted.
     let e3 = session.tick(ms(500), VadSignal::Speech);
     assert!(e3.is_empty());
 
-    // After silence exceeding pause_tolerance (800ms) resets the burst, a new burst emits again.
-    session.tick(ms(1000), VadSignal::Silence);
-    let e4 = session.tick(ms(800), VadSignal::Speech);
+    // After silence exceeding pause_tolerance (600ms) resets the burst, a new burst emits again.
+    session.tick(ms(800), VadSignal::Silence);
+    let e4 = session.tick(ms(1200), VadSignal::Speech);
     assert!(e4.contains(&SessionEvent::SpeechBurstStarted));
 }
 
@@ -230,8 +254,9 @@ fn recovery_floor_restored_when_speech_resumes_after_nudge() {
     assert_eq!(session.state(), SessionState::Nudging);
     assert_eq!(session.remaining_budget(), Duration::ZERO);
 
-    // Learner resumes speaking (even briefly).
-    let events = session.tick(ms(200), VadSignal::Speech);
+    // Brief utterance (300ms < 1200ms warmup) silences the nudge temporarily
+    // but must NOT grant recovery_floor.
+    let events = session.tick(ms(300), VadSignal::Speech);
     assert_eq!(
         events,
         vec![SessionEvent::StateChanged {
@@ -239,11 +264,38 @@ fn recovery_floor_restored_when_speech_resumes_after_nudge() {
             to: SessionState::Speaking,
         }]
     );
-    assert_eq!(session.remaining_budget(), cfg.recovery_floor);
+    assert_eq!(session.remaining_budget(), Duration::ZERO);
     assert_eq!(session.nudge_count(), 0);
 
-    // Silence exceeding pause_tolerance (800ms) drains 2s of the recovery floor (3s).
-    let e = session.tick(ms(2800), VadSignal::Silence);
+    // Going silent for 200ms decays the 300ms streak to 0 (200ms * 1.5 = 300ms)
+    // and immediately returns to Nudging.
+    let relapsed = session.tick(ms(200), VadSignal::Silence);
+    assert_eq!(
+        relapsed,
+        vec![
+            SessionEvent::StateChanged {
+                from: SessionState::Speaking,
+                to: SessionState::Listening,
+            },
+            SessionEvent::StateChanged {
+                from: SessionState::Listening,
+                to: SessionState::Nudging,
+            },
+            SessionEvent::Nudge(NudgeEvent {
+                tone: NudgeTone::Gentle,
+                count: 1,
+            }),
+        ]
+    );
+    assert_eq!(session.remaining_budget(), Duration::ZERO);
+
+    // Crossing warmup_threshold (1200ms) restores recovery_floor (3s).
+    let burst_events = session.tick(ms(1200), VadSignal::Speech);
+    assert!(burst_events.contains(&SessionEvent::SpeechBurstStarted));
+    assert_eq!(session.remaining_budget(), cfg.recovery_floor);
+
+    // Silence exceeding pause_tolerance (600ms) drains 2s of the recovery floor (3s).
+    let e = session.tick(ms(2600), VadSignal::Silence);
     assert_eq!(
         e,
         vec![SessionEvent::StateChanged {
@@ -274,7 +326,7 @@ fn pause_resume_and_stop_lifecycle() {
     let mut session = Session::new(Preset::Normal);
     session.start();
     session.tick(secs(4), VadSignal::Silence);
-    assert_eq!(session.remaining_budget(), secs(8));
+    assert_eq!(session.remaining_budget(), secs(16));
 
     // Pause preserves budget and ignores ticks.
     assert_eq!(
@@ -285,7 +337,7 @@ fn pause_resume_and_stop_lifecycle() {
         }]
     );
     assert!(session.tick(secs(30), VadSignal::Silence).is_empty());
-    assert_eq!(session.remaining_budget(), secs(8));
+    assert_eq!(session.remaining_budget(), secs(16));
 
     // Resume returns to Listening with preserved budget.
     assert_eq!(
@@ -295,7 +347,7 @@ fn pause_resume_and_stop_lifecycle() {
             to: SessionState::Listening,
         }]
     );
-    assert_eq!(session.remaining_budget(), secs(8));
+    assert_eq!(session.remaining_budget(), secs(16));
 
     // Stop resets to Idle and restores grace period.
     assert_eq!(
@@ -392,42 +444,34 @@ fn vad_port_trait_works_with_mock() {
 }
 
 #[test]
-fn brief_pause_within_tolerance_preserves_speech_streak_and_refills() {
+fn brief_pause_within_tolerance_decays_streak_and_blocks_filler_chaining() {
     let mut session = Session::new(Preset::Normal);
     session.start();
 
-    // Drain 6s so there is headroom to observe refills (12s -> 6s).
-    session.tick(secs(6), VadSignal::Silence);
-    assert_eq!(session.remaining_budget(), secs(6));
+    // Drain 10s so there is headroom to observe refills (20s -> 10s).
+    session.tick(secs(10), VadSignal::Silence);
+    assert_eq!(session.remaining_budget(), secs(10));
 
-    // Speak 500ms, then pause 500ms (within 800ms pause_tolerance).
-    session.tick(ms(500), VadSignal::Speech);
-    assert_eq!(session.state(), SessionState::Speaking);
-    let pause_events = session.tick(ms(500), VadSignal::Silence);
+    // Filler-word chaining (400ms speech + 400ms silence repeated) never reaches warmup
+    // because silence decays the streak by 1.5x (400ms * 1.5 = 600ms > 400ms).
+    for _ in 0..8 {
+        let s = session.tick(ms(400), VadSignal::Speech);
+        assert!(!s.contains(&SessionEvent::SpeechBurstStarted));
+        session.tick(ms(400), VadSignal::Silence);
+        assert_eq!(session.budget().speech_streak(), Duration::ZERO);
+    }
+    assert_eq!(session.remaining_budget(), secs(10));
+
+    // A sustained explanation with a brief breath (200ms <= 600ms pause_tolerance)
+    // keeps the streak alive (decayed by 300ms) without draining budget.
+    session.tick(secs(2), VadSignal::Speech);
+    assert!(session.budget().is_in_speech_burst());
+    let before_breath = session.remaining_budget();
+    let pause_events = session.tick(ms(200), VadSignal::Silence);
     assert!(pause_events.is_empty());
     assert_eq!(session.state(), SessionState::Speaking);
-    assert_eq!(session.remaining_budget(), secs(6));
-    assert_eq!(session.budget().speech_streak(), ms(500));
-
-    // Resume speaking for 500ms: total streak = 1.0s (0.2s beyond 800ms warmup).
-    // gain = 0.2 * 1.5 = 0.3s -> remaining = 6.3s.
-    let resume_events = session.tick(ms(500), VadSignal::Speech);
-    assert_eq!(resume_events, vec![SessionEvent::SpeechBurstStarted]);
-    assert!(session.budget().is_in_speech_burst());
-    assert!((session.remaining_budget().as_secs_f64() - 6.3).abs() < 1e-3);
-
-    // Another short pause (600ms <= 800ms), then 1.0s of speech keeps refilling
-    // immediately without re-emitting SpeechBurstStarted.
-    // gain = 1.0 * 1.5 = 1.5s -> remaining = 7.8s.
-    let before = session.remaining_budget().as_secs_f64();
-    let short_pause_events = session.tick(ms(600), VadSignal::Silence);
-    assert!(short_pause_events.is_empty());
-    assert_eq!(session.state(), SessionState::Speaking);
-    assert!(session.budget().is_in_speech_burst());
-
-    let continued_events = session.tick(ms(1000), VadSignal::Speech);
-    assert!(continued_events.is_empty());
-    assert!((session.remaining_budget().as_secs_f64() - (before + 1.5)).abs() < 1e-3);
+    assert_eq!(session.remaining_budget(), before_breath);
+    assert_eq!(session.budget().speech_streak(), ms(1700));
 }
 
 #[test]
@@ -435,14 +479,15 @@ fn pause_exceeding_tolerance_resets_streak_and_drains_only_excess() {
     let mut session = Session::new(Preset::Normal);
     session.start();
 
-    // Enter a speech burst by speaking 2.0s (grace_period is 7s, so 0.5s excess fills ~166ms).
+    // Drain 5s so there is headroom, then speak 2s to enter a burst.
+    session.tick(secs(5), VadSignal::Silence);
     session.tick(secs(2), VadSignal::Speech);
     assert_eq!(session.state(), SessionState::Speaking);
     assert!(session.budget().is_in_speech_burst());
     let before = session.remaining_budget();
 
-    // Silence of 1.2s exceeds the 800ms tolerance by 400ms.
-    let events = session.tick(ms(1200), VadSignal::Silence);
+    // Silence of 1.0s exceeds the 600ms tolerance by 400ms.
+    let events = session.tick(ms(1000), VadSignal::Silence);
     assert_eq!(
         events,
         vec![SessionEvent::StateChanged {

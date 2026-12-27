@@ -267,12 +267,15 @@ impl AppState {
     }
 
     fn refresh_overlay(&self) {
+        let state = self.session.state();
+        let momentum = self.session.burst_momentum();
+        let in_burst = self.session.is_in_speech_burst();
         if let Some(overlay) = &self.overlay {
-            overlay.update(self.session.state());
+            overlay.update(state, momentum, in_burst);
         }
         if let Some(settings) = &self.settings_window {
             if settings.is_visible() {
-                settings.update_session(self.session.state(), self.session.fill_ratio());
+                settings.update_session(state, self.session.fill_ratio(), momentum, in_burst);
                 settings.update_transcript_indicator(
                     self.transcript.indicator_state(&self.config.transcription),
                 );
@@ -410,7 +413,12 @@ fn main() -> std::process::ExitCode {
                 if let Some(win) = &state.borrow().settings_window {
                     if win.is_visible() {
                         let s = state.borrow();
-                        win.update_session(s.session.state(), s.session.fill_ratio());
+                        win.update_session(
+                            s.session.state(),
+                            s.session.fill_ratio(),
+                            s.session.burst_momentum(),
+                            s.session.is_in_speech_burst(),
+                        );
                         win.update_transcript_indicator(
                             s.transcript.indicator_state(&s.config.transcription),
                         );
@@ -424,6 +432,8 @@ fn main() -> std::process::ExitCode {
                     diagnostics,
                     session_state,
                     budget_ratio,
+                    burst_momentum,
+                    in_speech_burst,
                     transcript_indicator,
                 ) = {
                     let s = state.borrow();
@@ -433,6 +443,8 @@ fn main() -> std::process::ExitCode {
                         s.diagnostics.clone(),
                         s.session.state(),
                         s.session.fill_ratio(),
+                        s.session.burst_momentum(),
+                        s.session.is_in_speech_burst(),
                         s.transcript.indicator_state(&s.config.transcription),
                     )
                 };
@@ -464,7 +476,12 @@ fn main() -> std::process::ExitCode {
                         on_quit: on_quit_cb,
                     },
                 );
-                win.update_session(session_state, budget_ratio);
+                win.update_session(
+                    session_state,
+                    budget_ratio,
+                    burst_momentum,
+                    in_speech_burst,
+                );
                 win.update_transcript_indicator(transcript_indicator);
                 state.borrow_mut().settings_window = Some(win);
             })

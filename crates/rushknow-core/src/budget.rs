@@ -62,6 +62,15 @@ impl PauseBudget {
         self.in_speech_burst
     }
 
+    /// Normalized speech streak momentum relative to `full_burst_duration`, clamped to `0.0..=1.0`.
+    pub fn burst_momentum(&self) -> f64 {
+        let full_secs = self.config.full_burst_duration.as_secs_f64();
+        if full_secs <= 0.0 {
+            return 0.0;
+        }
+        (self.speech_streak.as_secs_f64() / full_secs).clamp(0.0, 1.0)
+    }
+
     /// Updates preset parameters, clamping remaining budget to the new ceiling.
     pub fn set_config(&mut self, config: PresetConfig) {
         self.config = config;
@@ -84,8 +93,9 @@ impl PauseBudget {
     /// Records `dt` of continuous speech.
     ///
     /// Speech below `warmup_threshold` never refills the budget. Once the streak
-    /// crosses `warmup_threshold`, only the duration beyond the threshold refills
-    /// the budget proportionally to `fill_rate`, capped at `max_budget`.
+    /// crosses `warmup_threshold`, the budget refills along the normalized
+    /// exponential curve spanning `warmup_threshold..=full_burst_duration`,
+    /// capped at `max_budget`.
     ///
     /// Returns `true` if a speech burst is active after recording this tick.
     pub fn record_speech(&mut self, dt: Duration) -> bool {
@@ -94,29 +104,25 @@ impl PauseBudget {
         }
 
         self.silence_gap = Duration::ZERO;
+        let prev_streak = self.speech_streak;
+        self.speech_streak = self.speech_streak.saturating_add(dt);
+
+        if !self.in_speech_burst && self.speech_streak >= self.config.warmup_threshold {
+            self.in_speech_burst = true;
+        }
 
         if self.in_speech_burst {
-            self.speech_streak = self.speech_streak.saturating_add(dt);
-            self.refill(dt);
-            return true;
+            self.refill_range(prev_streak, self.speech_streak);
         }
 
-        self.speech_streak = self.speech_streak.saturating_add(dt);
-        if self.speech_streak >= self.config.warmup_threshold {
-            self.in_speech_burst = true;
-            let excess = self
-                .speech_streak
-                .saturating_sub(self.config.warmup_threshold);
-            self.refill(excess);
-            return true;
-        }
-
-        false
+        self.in_speech_burst
     }
 
     /// Records `dt` of silence, allowing brief pauses up to `pause_tolerance`
-    /// while a speech streak is active before resetting the streak and draining
-    /// the remaining budget by any excess silence.
+    /// while a speech streak is active. Micro-silences within tolerance decay
+    /// `speech_streak` by `dt * streak_decay_rate` to discourage filler-word
+    /// chaining; exceeding `pause_tolerance` resets the streak and drains the
+    /// remaining budget by the excess silence.
     ///
     /// Returns `true` when the budget is depleted.
     pub fn record_silence(&mut self, dt: Duration) -> bool {
@@ -127,6 +133,13 @@ impl PauseBudget {
         if !self.speech_streak.is_zero() {
             self.silence_gap = self.silence_gap.saturating_add(dt);
             if self.silence_gap <= self.config.pause_tolerance {
+                let decay_secs = dt.as_secs_f64() * self.config.streak_decay_rate.max(0.0);
+                let decay = Duration::from_secs_f64(decay_secs);
+                self.speech_streak = self.speech_streak.saturating_sub(decay);
+                if self.speech_streak.is_zero() {
+                    self.reset_speech_streak();
+                    return self.is_depleted();
+                }
                 return false;
             }
             let excess = self.silence_gap.saturating_sub(self.config.pause_tolerance);
@@ -147,12 +160,52 @@ impl PauseBudget {
         }
     }
 
-    fn refill(&mut self, speech_duration: Duration) {
-        if speech_duration.is_zero() || self.config.fill_rate <= 0.0 {
+    fn cumulative_curve(&self, streak: Duration) -> f64 {
+        let warmup = self.config.warmup_threshold.as_secs_f64();
+        let full = self.config.full_burst_duration.as_secs_f64();
+        let span = full - warmup;
+        let streak_secs = streak.as_secs_f64();
+        if streak_secs <= warmup || span <= 0.0 {
+            return 0.0;
+        }
+        let u = ((streak_secs - warmup) / span).clamp(0.0, 1.0);
+        let k = self.config.curve_steepness;
+        if k <= 1e-6 {
+            u
+        } else {
+            ((k * u).exp() - 1.0) / (k.exp() - 1.0)
+        }
+    }
+
+    fn refill_range(&mut self, prev_streak: Duration, new_streak: Duration) {
+        if new_streak <= prev_streak || new_streak <= self.config.warmup_threshold {
             return;
         }
-        let gain_secs = speech_duration.as_secs_f64() * self.config.fill_rate;
-        let gain = Duration::from_secs_f64(gain_secs);
+        let max_secs = self.config.max_budget.as_secs_f64();
+        if max_secs <= 0.0 {
+            return;
+        }
+
+        let delta_fraction =
+            (self.cumulative_curve(new_streak) - self.cumulative_curve(prev_streak)).max(0.0);
+        let mut gain_secs = max_secs * delta_fraction;
+
+        let tail_start = prev_streak.max(self.config.full_burst_duration);
+        let tail_secs = new_streak.saturating_sub(tail_start).as_secs_f64();
+        if tail_secs > 0.0 {
+            let warmup = self.config.warmup_threshold.as_secs_f64();
+            let full = self.config.full_burst_duration.as_secs_f64();
+            let span = (full - warmup).max(1e-6);
+            let k = self.config.curve_steepness;
+            let peak_slope = if k <= 1e-6 {
+                1.0
+            } else {
+                (k * k.exp()) / (k.exp() - 1.0)
+            };
+            gain_secs += max_secs * peak_slope * (tail_secs / span);
+        }
+
+        let gain = Duration::from_secs_f64(gain_secs.max(0.0));
         self.remaining = self
             .remaining
             .saturating_add(gain)
