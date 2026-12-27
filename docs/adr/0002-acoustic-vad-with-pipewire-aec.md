@@ -11,5 +11,6 @@ Rushknow must detect continuous speech offline with low latency while ignoring k
 ## Consequences
 
 - On Linux, system audio cancellation relies on PipeWire's echo-cancel module being active; the app should detect and guide or configure the PipeWire AEC node when absent.
+- As an exception to playback muting, when PipeWire AEC is active, VAD stays active during nudge playback using a stricter speech threshold and a sustained confirmation streak so the learner can barge in and interrupt spoken prompts by speaking over them. When AEC is inactive, VAD remains hard-muted during playback.
 - Future Android and iOS clients will use platform-native echo cancellation (such as Android `AcousticEchoCanceler` and iOS VoiceProcessingIO) feeding the same Rust VAD core.
 - Acoustic VAD remains the sole speech-activity detector driving the session pause budget and nudges; optional OpenAI-compatible speech-to-text runs asynchronously outside the VAD path so transcription latency or unavailability never affects speech detection.

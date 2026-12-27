@@ -7,7 +7,7 @@ use crate::preset::PresetConfig;
 const MAX_BACKOFF_SECS: f64 = 60.0;
 const MIN_JITTERED_INTERVAL_SECS: f64 = 1.0;
 const DEFAULT_MAX_NUDGES: u32 = 4;
-const DEFAULT_SEED: u64 = 0x5255_5348_4B4E_4F57;
+pub const DEFAULT_SEED: u64 = 0x5255_5348_4B4E_4F57;
 
 /// Escalating tone used for subtle pre-alerts and spoken nudges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -36,16 +36,16 @@ pub enum NudgeTickOutcome {
 
 /// Tiny deterministic PRNG so core anti-habituation jitter needs no external deps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SplitMix64 {
+pub struct SplitMix64 {
     state: u64,
 }
 
 impl SplitMix64 {
-    fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -54,7 +54,7 @@ impl SplitMix64 {
     }
 
     /// Returns a deterministic value in `[-1.0, 1.0]`.
-    fn next_signed_unit(&mut self) -> f64 {
+    pub fn next_signed_unit(&mut self) -> f64 {
         let unit = (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
         unit * 2.0 - 1.0
     }
@@ -116,12 +116,12 @@ impl NudgePolicy {
         }
     }
 
-    pub fn set_config(&mut self, base_interval: Duration, max_nudges: u32, jitter_ratio: f64) {
-        self.base_interval = base_interval;
-        self.max_nudges = max_nudges;
-        self.jitter_ratio = jitter_ratio;
+    pub fn set_config(&mut self, config: PresetConfig) {
+        self.base_interval = config.nudge_interval;
+        self.max_nudges = config.max_nudges_before_auto_pause;
+        self.jitter_ratio = config.nudge_jitter_ratio;
         if !self.active {
-            self.next_interval = base_interval;
+            self.next_interval = config.nudge_interval;
         }
     }
 

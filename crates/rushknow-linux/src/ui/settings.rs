@@ -18,7 +18,7 @@ use rushknow_core::session::SessionState;
 
 use super::{
     apply_momentum_class, apply_pre_alert_class, apply_session_state_class, momentum_css_class,
-    session_ui_state, TranscriptIndicatorState,
+    session_ui_state, SessionUiSnapshot, TranscriptIndicatorState,
 };
 use crate::transcript::client::check_server_connection;
 use crate::transcript::default_transcripts_dir;
@@ -317,36 +317,31 @@ impl SettingsWindow {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_session(
-        &self,
-        state: SessionState,
-        budget_ratio: f64,
-        burst_momentum: f64,
-        in_speech_burst: bool,
-        is_pre_alert: bool,
-        thinking_remaining: Option<Duration>,
-        thinking_progress: f64,
-    ) {
-        let meta = session_ui_state(state);
+    pub fn update_session(&self, snapshot: &SessionUiSnapshot) {
+        let meta = session_ui_state(snapshot.state);
         apply_session_state_class(&self.session_card, meta.css_class);
-        apply_pre_alert_class(&self.session_card, is_pre_alert);
+        apply_pre_alert_class(&self.session_card, snapshot.is_pre_alert);
         apply_momentum_class(
             &self.session_card,
-            momentum_css_class(state, burst_momentum, in_speech_burst),
+            momentum_css_class(
+                snapshot.state,
+                snapshot.burst_momentum,
+                snapshot.in_speech_burst,
+            ),
         );
-        if state == SessionState::Thinking {
-            if let Some(remaining) = thinking_remaining {
+        if snapshot.state == SessionState::Thinking {
+            if let Some(remaining) = snapshot.thinking_remaining {
                 let secs = remaining.as_secs_f64().ceil() as u64;
                 self.state_label.set_text(&format!("Réflexion ({secs} s)"));
             } else {
                 self.state_label.set_text(meta.label);
             }
             self.budget_bar
-                .set_fraction(thinking_progress.clamp(0.0, 1.0));
+                .set_fraction(snapshot.thinking_progress.clamp(0.0, 1.0));
         } else {
             self.state_label.set_text(meta.label);
-            self.budget_bar.set_fraction(budget_ratio.clamp(0.0, 1.0));
+            self.budget_bar
+                .set_fraction(snapshot.budget_ratio.clamp(0.0, 1.0));
         }
         self.toggle_btn.set_label(meta.menu_toggle_label);
         self.stop_btn.set_sensitive(meta.stop_enabled);

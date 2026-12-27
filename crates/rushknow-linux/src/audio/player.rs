@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rodio::{Decoder, OutputStream, Sink, Source};
 use rushknow_core::nudge::NudgeTone;
+use rushknow_core::{SplitMix64, DEFAULT_SEED};
 
 /// Short post-playback tail guard so room echo finishes before VAD unmutes.
 const POST_PLAYBACK_MUTE_TAIL: Duration = Duration::from_millis(250);
@@ -42,7 +43,7 @@ struct ShuffleBag {
     order: Vec<usize>,
     cursor: usize,
     last: Option<usize>,
-    rng_state: u64,
+    rng: SplitMix64,
 }
 
 impl ShuffleBag {
@@ -52,18 +53,10 @@ impl ShuffleBag {
             order: (0..len).collect(),
             cursor: len,
             last: None,
-            rng_state: seed,
+            rng: SplitMix64::new(seed),
         };
         bag.reshuffle();
         bag
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
     }
 
     fn reshuffle(&mut self) {
@@ -72,12 +65,12 @@ impl ShuffleBag {
             return;
         }
         for i in (1..self.len).rev() {
-            let j = (self.next_u64() as usize) % (i + 1);
+            let j = (self.rng.next_u64() as usize) % (i + 1);
             self.order.swap(i, j);
         }
         if let Some(prev) = self.last {
             if self.order[0] == prev {
-                let swap_idx = 1 + ((self.next_u64() as usize) % (self.len - 1));
+                let swap_idx = 1 + ((self.rng.next_u64() as usize) % (self.len - 1));
                 self.order.swap(0, swap_idx);
             }
         }
@@ -102,7 +95,7 @@ fn default_seed() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x5255_5348_4B4E_4F57)
+        .unwrap_or(DEFAULT_SEED)
 }
 
 /// Cancellation handle for a single active nudge playback.

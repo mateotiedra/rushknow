@@ -3,11 +3,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::PauseBudget;
-use crate::nudge::{NudgeEvent, NudgePolicy, NudgeTickOutcome, NudgeTone};
+use crate::nudge::{NudgeEvent, NudgePolicy, NudgeTickOutcome, NudgeTone, DEFAULT_SEED};
 use crate::preset::{Preset, PresetConfig};
 use crate::vad::VadSignal;
-
-const DEFAULT_SESSION_SEED: u64 = 0x5255_5348_4B4E_4F57;
 
 /// Current lifecycle state of a revision [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -49,7 +47,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(preset: Preset) -> Self {
-        Self::new_with_seed(preset, DEFAULT_SESSION_SEED)
+        Self::new_with_seed(preset, DEFAULT_SEED)
     }
 
     pub fn new_with_seed(preset: Preset, seed: u64) -> Self {
@@ -151,10 +149,7 @@ impl Session {
         }
         self.budget.reset_to_grace_period();
         self.nudge_policy.reset();
-        self.needs_recovery_floor = false;
-        self.pre_alert_emitted = false;
-        self.thinking_remaining = Duration::ZERO;
-        self.thinking_total = Duration::ZERO;
+        self.clear_ephemeral_state();
         self.transition_to(SessionState::Listening)
             .into_iter()
             .collect()
@@ -171,8 +166,7 @@ impl Session {
         }
         self.nudge_policy.reset();
         self.budget.reset_speech_streak();
-        self.needs_recovery_floor = false;
-        self.pre_alert_emitted = false;
+        self.clear_ephemeral_state();
         self.thinking_total = resolved;
         self.thinking_remaining = resolved;
         self.transition_to(SessionState::Thinking)
@@ -187,10 +181,7 @@ impl Session {
         }
         self.nudge_policy.reset();
         self.budget.reset_speech_streak();
-        self.needs_recovery_floor = false;
-        self.pre_alert_emitted = false;
-        self.thinking_remaining = Duration::ZERO;
-        self.thinking_total = Duration::ZERO;
+        self.clear_ephemeral_state();
         self.transition_to(SessionState::Paused)
             .into_iter()
             .collect()
@@ -213,10 +204,7 @@ impl Session {
         }
         self.nudge_policy.reset();
         self.budget.reset_to_grace_period();
-        self.needs_recovery_floor = false;
-        self.pre_alert_emitted = false;
-        self.thinking_remaining = Duration::ZERO;
-        self.thinking_total = Duration::ZERO;
+        self.clear_ephemeral_state();
         self.transition_to(SessionState::Idle).into_iter().collect()
     }
 
@@ -225,11 +213,7 @@ impl Session {
         self.preset = preset;
         let config = preset.config();
         self.budget.set_config(config);
-        self.nudge_policy.set_config(
-            config.nudge_interval,
-            config.max_nudges_before_auto_pause,
-            config.nudge_jitter_ratio,
-        );
+        self.nudge_policy.set_config(config);
     }
 
     /// Advances the session state machine by `dt` using the latest [`VadSignal`].
@@ -297,15 +281,7 @@ impl Session {
                     if self.thinking_remaining.is_zero() {
                         self.thinking_total = Duration::ZERO;
                         self.budget.deplete();
-                        self.needs_recovery_floor = true;
-                        self.pre_alert_emitted = false;
-                        if let Some(ev) = self.transition_to(SessionState::Nudging) {
-                            events.push(ev);
-                        }
-                        events.push(SessionEvent::Nudge(
-                            self.nudge_policy
-                                .trigger_with_tone(NudgeTone::ThinkingWindowEnded),
-                        ));
+                        self.enter_nudging(NudgeTone::ThinkingWindowEnded, &mut events);
                     }
                 }
                 SessionState::Speaking => {
@@ -316,26 +292,14 @@ impl Session {
                         }
                     }
                     if depleted {
-                        self.budget.reset_thinking_reserve();
-                        self.pre_alert_emitted = false;
-                        self.needs_recovery_floor = true;
-                        if let Some(ev) = self.transition_to(SessionState::Nudging) {
-                            events.push(ev);
-                        }
-                        events.push(SessionEvent::Nudge(self.nudge_policy.trigger()));
+                        self.enter_nudging(NudgeTone::CheckIn, &mut events);
                     } else if self.state == SessionState::Listening {
                         self.maybe_emit_pre_alert(&mut events);
                     }
                 }
                 SessionState::Listening => {
                     if self.budget.record_silence(dt) {
-                        self.budget.reset_thinking_reserve();
-                        self.pre_alert_emitted = false;
-                        self.needs_recovery_floor = true;
-                        if let Some(ev) = self.transition_to(SessionState::Nudging) {
-                            events.push(ev);
-                        }
-                        events.push(SessionEvent::Nudge(self.nudge_policy.trigger()));
+                        self.enter_nudging(NudgeTone::CheckIn, &mut events);
                     } else {
                         self.maybe_emit_pre_alert(&mut events);
                     }
@@ -361,6 +325,25 @@ impl Session {
         }
 
         events
+    }
+
+    fn clear_ephemeral_state(&mut self) {
+        self.needs_recovery_floor = false;
+        self.pre_alert_emitted = false;
+        self.thinking_remaining = Duration::ZERO;
+        self.thinking_total = Duration::ZERO;
+    }
+
+    fn enter_nudging(&mut self, first_tone: NudgeTone, events: &mut Vec<SessionEvent>) {
+        self.budget.reset_thinking_reserve();
+        self.pre_alert_emitted = false;
+        self.needs_recovery_floor = true;
+        if let Some(ev) = self.transition_to(SessionState::Nudging) {
+            events.push(ev);
+        }
+        events.push(SessionEvent::Nudge(
+            self.nudge_policy.trigger_with_tone(first_tone),
+        ));
     }
 
     fn maybe_emit_pre_alert(&mut self, events: &mut Vec<SessionEvent>) {

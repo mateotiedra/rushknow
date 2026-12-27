@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gtk4::cairo;
 use gtk4::gdk::{Cursor, Display};
@@ -16,7 +15,7 @@ use rushknow_core::session::SessionState;
 
 use super::{
     apply_momentum_class, apply_pre_alert_class, apply_session_state_class,
-    format_thinking_countdown, momentum_css_class, session_ui_state,
+    format_thinking_countdown, momentum_css_class, session_ui_state, SessionUiSnapshot,
 };
 
 const EDGE_MARGIN: i32 = 12;
@@ -347,23 +346,20 @@ impl OverlayWindow {
         }
     }
 
-    pub fn update(
-        &self,
-        state: SessionState,
-        burst_momentum: f64,
-        in_speech_burst: bool,
-        is_pre_alert: bool,
-        thinking_remaining: Option<Duration>,
-    ) {
-        let meta = session_ui_state(state);
+    pub fn update(&self, snapshot: &SessionUiSnapshot) {
+        let meta = session_ui_state(snapshot.state);
         apply_session_state_class(&self.container, meta.css_class);
-        apply_pre_alert_class(&self.container, is_pre_alert);
+        apply_pre_alert_class(&self.container, snapshot.is_pre_alert);
         apply_momentum_class(
             &self.container,
-            momentum_css_class(state, burst_momentum, in_speech_burst),
+            momentum_css_class(
+                snapshot.state,
+                snapshot.burst_momentum,
+                snapshot.in_speech_burst,
+            ),
         );
-        if state == SessionState::Thinking {
-            if let Some(remaining) = thinking_remaining {
+        if snapshot.state == SessionState::Thinking {
+            if let Some(remaining) = snapshot.thinking_remaining {
                 self.state_label
                     .set_text(&format_thinking_countdown(remaining));
             } else {

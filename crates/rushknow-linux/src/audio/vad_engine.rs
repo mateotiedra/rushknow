@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use earshot::Detector;
 use rushknow_core::vad::{VadPort, VadSignal};
@@ -34,7 +35,10 @@ const MAX_BARGE_IN_BUFFER_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 2;
 pub enum VadPollOutcome {
     Normal(VadSignal, Vec<f32>),
     Muted,
-    BargeIn(Vec<f32>),
+    BargeIn {
+        samples: Vec<f32>,
+        confirmed_duration: Duration,
+    },
 }
 
 /// Pure local acoustic Voice Activity Detector backed by `earshot`.
@@ -118,27 +122,29 @@ impl AcousticVad {
     }
 
     /// Evaluates complete 256-sample frames and returns valid speech probability scores
-    /// without mutating `speech_active` or hangover state.
-    pub fn evaluate_frame_scores(&mut self, samples: &[f32]) -> Vec<f32> {
+    /// paired with their PCM frames without mutating `speech_active` or hangover state.
+    pub fn evaluate_frames(&mut self, samples: &[f32]) -> Vec<(f32, [f32; FRAME_LEN])> {
         for &sample in samples {
             self.pending.push(sample.clamp(-1.0, 1.0));
         }
 
-        let mut scores = Vec::new();
+        let mut frames = Vec::new();
         let mut offset = 0;
         while offset + FRAME_LEN <= self.pending.len() {
             let frame = &self.pending[offset..offset + FRAME_LEN];
-            let score = self.detector.predict_f32(frame);
+            let mut frame_arr = [0.0f32; FRAME_LEN];
+            frame_arr.copy_from_slice(frame);
+            let score = self.detector.predict_f32(&frame_arr);
             if score >= 0.0 {
                 self.last_score = score;
-                scores.push(score);
+                frames.push((score, frame_arr));
             }
             offset += FRAME_LEN;
         }
         if offset > 0 {
             self.pending.drain(..offset);
         }
-        scores
+        frames
     }
 }
 
@@ -267,15 +273,17 @@ impl VadEngine {
             let drained = std::mem::take(&mut self.scratch);
             self.scratch.reserve(FRAME_LEN * 4);
 
-            self.push_barge_in_samples(&drained);
-            let scores = self.vad.evaluate_frame_scores(&drained);
-            if self.update_barge_in_scores(&scores) {
-                let captured = self.barge_in_samples.drain(..).collect();
+            let frames = self.vad.evaluate_frames(&drained);
+            if let Some(confirmed_duration) = self.update_barge_in_frames(&frames) {
+                let samples: Vec<f32> = self.barge_in_samples.drain(..).collect();
                 self.reset_barge_in();
                 self.was_muted = false;
                 self.vad.speech_active = true;
                 self.vad.hangover_remaining = self.vad.hangover_frames;
-                return VadPollOutcome::BargeIn(captured);
+                return VadPollOutcome::BargeIn {
+                    samples,
+                    confirmed_duration,
+                };
             }
             return VadPollOutcome::Muted;
         }
@@ -292,23 +300,33 @@ impl VadEngine {
         }
     }
 
-    fn update_barge_in_scores(&mut self, scores: &[f32]) -> bool {
-        for &score in scores {
-            if score >= BARGE_IN_SPEECH_THRESHOLD {
+    fn update_barge_in_frames(
+        &mut self,
+        frames: &[(f32, [f32; FRAME_LEN])],
+    ) -> Option<Duration> {
+        for (score, frame) in frames {
+            if *score >= BARGE_IN_SPEECH_THRESHOLD {
+                self.push_barge_in_samples(frame);
                 self.barge_in_speech_frames = self.barge_in_speech_frames.saturating_add(1);
                 self.barge_in_silence_frames = 0;
                 if self.barge_in_speech_frames >= BARGE_IN_CONFIRM_FRAMES {
-                    return true;
+                    let duration_ms = (self.barge_in_speech_frames as u64)
+                        * (FRAME_LEN as u64)
+                        * 1000
+                        / (SAMPLE_RATE_HZ as u64);
+                    return Some(Duration::from_millis(duration_ms));
                 }
             } else {
                 self.barge_in_silence_frames = self.barge_in_silence_frames.saturating_add(1);
                 if self.barge_in_silence_frames > BARGE_IN_SILENCE_TOLERANCE {
                     self.barge_in_speech_frames = 0;
                     self.barge_in_samples.clear();
+                } else if self.barge_in_speech_frames > 0 {
+                    self.push_barge_in_samples(frame);
                 }
             }
         }
-        false
+        None
     }
 
     fn reset_barge_in(&mut self) {
@@ -399,18 +417,36 @@ mod tests {
         assert_eq!(engine.poll_with_barge_in(), VadPollOutcome::Muted);
         assert_eq!(engine.barge_in_speech_frames, 0);
 
-        engine.push_barge_in_samples(&vec![0.3f32; FRAME_LEN * 4]);
-        let mut scores = vec![0.8f32; 5];
-        scores.extend(vec![0.1f32; 3]); // exceeds tolerance -> resets streak
-        assert!(!engine.update_barge_in_scores(&scores));
+        let mut frames = vec![(0.8f32, [0.3f32; FRAME_LEN]); 5];
+        frames.extend(vec![(0.1f32, [0.0f32; FRAME_LEN]); 3]); // exceeds tolerance -> resets streak
+        assert_eq!(engine.update_barge_in_frames(&frames), None);
         assert_eq!(engine.barge_in_speech_frames, 0);
         assert!(engine.barge_in_samples.is_empty());
 
-        engine.push_barge_in_samples(&vec![0.4f32; FRAME_LEN * 12]);
-        let mut sustained = vec![0.8f32; 6];
-        sustained.extend(vec![0.2f32; 2]); // within tolerance
-        sustained.extend(vec![0.9f32; 6]); // reaches 12 speech frames
-        assert!(engine.update_barge_in_scores(&sustained));
-        assert_eq!(engine.barge_in_samples.len(), FRAME_LEN * 12);
+        let mut sustained = vec![(0.8f32, [0.4f32; FRAME_LEN]); 6];
+        sustained.extend(vec![(0.2f32, [0.1f32; FRAME_LEN]); 2]); // within tolerance
+        sustained.extend(vec![(0.9f32, [0.5f32; FRAME_LEN]); 6]); // reaches 12 speech frames
+        assert_eq!(
+            engine.update_barge_in_frames(&sustained),
+            Some(Duration::from_millis(192))
+        );
+        assert_eq!(engine.barge_in_samples.len(), FRAME_LEN * 14);
+    }
+
+    #[test]
+    fn barge_in_silence_reset_mid_tick_preserves_following_speech_frames() {
+        let mute = Arc::new(AtomicBool::new(true));
+        let mut engine = VadEngine::new(mute);
+        engine.set_barge_in_enabled(true);
+
+        let mut frames = vec![(0.1f32, [0.0f32; FRAME_LEN]); 4];
+        frames.extend(vec![(0.9f32, [0.5f32; FRAME_LEN]); 12]);
+
+        assert_eq!(
+            engine.update_barge_in_frames(&frames),
+            Some(Duration::from_millis(192))
+        );
+        assert_eq!(engine.barge_in_samples.len(), 12 * FRAME_LEN);
+        assert!(engine.barge_in_samples.iter().all(|&s| s == 0.5f32));
     }
 }

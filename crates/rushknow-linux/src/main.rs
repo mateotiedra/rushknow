@@ -18,7 +18,7 @@ use gtk4::prelude::*;
 use gtk4::Application;
 use rushknow_core::config::{OverlayPosition, TranscriptionConfig};
 use rushknow_core::preset::Preset;
-use rushknow_core::{NudgeTone, Session, SessionEvent, SessionState, VadSignal};
+use rushknow_core::{NudgeTone, Session, SessionEvent, SessionState, VadSignal, DEFAULT_SEED};
 
 use audio::{detect_pipewire_aec_status, AecStatus, MicCapture, NudgePlayer, VadEngine, VadPollOutcome};
 use ipc::{send_command, IpcCommand, IpcServer};
@@ -27,6 +27,7 @@ use transcript_controller::TranscriptController;
 use ui::overlay::{OverlayCallbacks, OverlayWindow};
 use ui::settings::{AudioDiagnostics, SettingsCallbacks, SettingsWindow};
 use ui::transcript::TranscriptWindow;
+use ui::SessionUiSnapshot;
 
 const APP_ID: &str = "org.rushknow.Rushknow";
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
@@ -95,7 +96,7 @@ impl AppState {
         let runtime_seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x5255_5348_4B4E_4F57);
+            .unwrap_or(DEFAULT_SEED);
         let session = Session::new_with_seed(config.preset, runtime_seed);
         let player = NudgePlayer::new(Arc::clone(&mute_flag));
         let transcript = TranscriptController::new(&config.transcription);
@@ -280,18 +281,21 @@ impl AppState {
         }
 
         if self.session.is_active() {
-            let (signal, samples) = match self.vad.poll_with_barge_in() {
-                VadPollOutcome::Normal(signal, samples) => (signal, samples),
-                VadPollOutcome::Muted => (VadSignal::Muted, Vec::new()),
-                VadPollOutcome::BargeIn(samples) => {
+            let (signal, samples, session_dt) = match self.vad.poll_with_barge_in() {
+                VadPollOutcome::Normal(signal, samples) => (signal, samples, dt),
+                VadPollOutcome::Muted => (VadSignal::Muted, Vec::new(), dt),
+                VadPollOutcome::BargeIn {
+                    samples,
+                    confirmed_duration,
+                } => {
                     self.player.stop();
-                    (VadSignal::Speech, samples)
+                    (VadSignal::Speech, samples, dt.max(confirmed_duration))
                 }
             };
             self.transcript
                 .on_audio_tick(dt, &samples, signal, &self.config.transcription);
 
-            let events = self.session.tick(dt, signal);
+            let events = self.session.tick(session_dt, signal);
             for event in events {
                 match event {
                     SessionEvent::PreAlert => {
@@ -325,27 +329,13 @@ impl AppState {
     }
 
     fn refresh_overlay(&self) {
-        let state = self.session.state();
-        let momentum = self.session.burst_momentum();
-        let in_burst = self.session.is_in_speech_burst();
-        let is_pre_alert = self.session.is_pre_alert();
-        let thinking_remaining = (state == SessionState::Thinking)
-            .then(|| self.session.thinking_remaining());
-        let thinking_progress = self.session.thinking_progress();
+        let snapshot = SessionUiSnapshot::from_session(&self.session);
         if let Some(overlay) = &self.overlay {
-            overlay.update(state, momentum, in_burst, is_pre_alert, thinking_remaining);
+            overlay.update(&snapshot);
         }
         if let Some(settings) = &self.settings_window {
             if settings.is_visible() {
-                settings.update_session(
-                    state,
-                    self.session.fill_ratio(),
-                    momentum,
-                    in_burst,
-                    is_pre_alert,
-                    thinking_remaining,
-                    thinking_progress,
-                );
+                settings.update_session(&snapshot);
                 settings.update_transcript_indicator(
                     self.transcript.indicator_state(&self.config.transcription),
                 );
@@ -488,17 +478,8 @@ fn main() -> std::process::ExitCode {
                 if let Some(win) = &state.borrow().settings_window {
                     if win.is_visible() {
                         let s = state.borrow();
-                        let st = s.session.state();
-                        win.update_session(
-                            st,
-                            s.session.fill_ratio(),
-                            s.session.burst_momentum(),
-                            s.session.is_in_speech_burst(),
-                            s.session.is_pre_alert(),
-                            (st == SessionState::Thinking)
-                                .then(|| s.session.thinking_remaining()),
-                            s.session.thinking_progress(),
-                        );
+                        let snapshot = SessionUiSnapshot::from_session(&s.session);
+                        win.update_session(&snapshot);
                         win.update_transcript_indicator(
                             s.transcript.indicator_state(&s.config.transcription),
                         );
@@ -506,33 +487,13 @@ fn main() -> std::process::ExitCode {
                         return;
                     }
                 }
-                let (
-                    preset,
-                    transcription,
-                    diagnostics,
-                    session_state,
-                    budget_ratio,
-                    burst_momentum,
-                    in_speech_burst,
-                    is_pre_alert,
-                    thinking_remaining,
-                    thinking_progress,
-                    transcript_indicator,
-                ) = {
+                let (preset, transcription, diagnostics, snapshot, transcript_indicator) = {
                     let s = state.borrow();
-                    let st = s.session.state();
                     (
                         s.session.preset(),
                         s.config.transcription.clone(),
                         s.diagnostics.clone(),
-                        st,
-                        s.session.fill_ratio(),
-                        s.session.burst_momentum(),
-                        s.session.is_in_speech_burst(),
-                        s.session.is_pre_alert(),
-                        (st == SessionState::Thinking)
-                            .then(|| s.session.thinking_remaining()),
-                        s.session.thinking_progress(),
+                        SessionUiSnapshot::from_session(&s.session),
                         s.transcript.indicator_state(&s.config.transcription),
                     )
                 };
@@ -565,15 +526,7 @@ fn main() -> std::process::ExitCode {
                         on_quit: on_quit_cb,
                     },
                 );
-                win.update_session(
-                    session_state,
-                    budget_ratio,
-                    burst_momentum,
-                    in_speech_burst,
-                    is_pre_alert,
-                    thinking_remaining,
-                    thinking_progress,
-                );
+                win.update_session(&snapshot);
                 win.update_transcript_indicator(transcript_indicator);
                 state.borrow_mut().settings_window = Some(win);
             })

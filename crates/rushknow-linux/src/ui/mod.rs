@@ -51,6 +51,33 @@ impl TranscriptIndicatorState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionUiSnapshot {
+    pub state: SessionState,
+    pub budget_ratio: f64,
+    pub burst_momentum: f64,
+    pub in_speech_burst: bool,
+    pub is_pre_alert: bool,
+    pub thinking_remaining: Option<Duration>,
+    pub thinking_progress: f64,
+}
+
+impl SessionUiSnapshot {
+    pub fn from_session(session: &rushknow_core::Session) -> Self {
+        let state = session.state();
+        Self {
+            state,
+            budget_ratio: session.fill_ratio(),
+            burst_momentum: session.burst_momentum(),
+            in_speech_burst: session.is_in_speech_burst(),
+            is_pre_alert: session.is_pre_alert(),
+            thinking_remaining: (state == SessionState::Thinking)
+                .then(|| session.thinking_remaining()),
+            thinking_progress: session.thinking_progress(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionUiState {
     pub css_class: &'static str,
@@ -118,7 +145,7 @@ pub fn apply_pre_alert_class(widget: &impl WidgetExt, active: bool) {
     }
 }
 
-/// Formats a remaining thinking window duration concisely for the overlay pill.
+/// Formats a remaining thinking window duration concisely for the overlay.
 pub fn format_thinking_countdown(remaining: Duration) -> String {
     let secs = remaining.as_secs_f64().ceil() as u64;
     if secs >= 60 {
