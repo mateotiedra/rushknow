@@ -198,6 +198,9 @@ impl AppState {
     }
 
     fn handle_session_events(&mut self, events: &[SessionEvent]) {
+        let has_break_suggestion = events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::BreakSuggested { .. }));
         for event in events {
             match *event {
                 SessionEvent::PreAlert => {
@@ -205,7 +208,12 @@ impl AppState {
                 }
                 SessionEvent::Nudge(nudge) => {
                     self.transcript.record_nudge();
-                    self.player.play_nudge(nudge.tone);
+                    if !has_break_suggestion {
+                        self.player.play_nudge(nudge.tone);
+                    }
+                }
+                SessionEvent::BreakSuggested { .. } => {
+                    self.player.play_break_suggestion();
                 }
                 SessionEvent::AutoPaused => {
                     self.transcript
@@ -215,7 +223,11 @@ impl AppState {
                     self.transcript
                         .on_break_started(&self.config.transcription, kind, duration);
                 }
-                SessionEvent::BreakEnded | SessionEvent::FocusBlockStarted { .. } => {
+                SessionEvent::BreakEnded => {
+                    self.transcript.on_break_ended();
+                    self.player.play_break_end();
+                }
+                SessionEvent::FocusBlockStarted { .. } => {
                     self.transcript.on_break_ended();
                 }
                 _ => {}
