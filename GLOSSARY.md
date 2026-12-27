@@ -12,6 +12,22 @@ _Avoid_: Run, study block, timer
 The remaining allowance of silence available to the learner during a **Session** before a **Nudge** is triggered, earned through **Speech Bursts** and depleted by silence.
 _Avoid_: Momentum, tank, gauge, timeout, credit
 
+**Thinking Reserve**:
+Bonus silence ceiling above the base **Pause Budget** earned through sustained speech past the full burst duration, spent first during silence and reset when a **Nudge** triggers.
+_Avoid_: Bonus tank, overtime, extra grace
+
+**Thinking Window**:
+An explicit, time-boxed silent period requested by the learner during a **Session**, always ending with a spoken **Check-In** if speech has not resumed.
+_Avoid_: Break, snooze, mute timer
+
+**Pre-Alert**:
+A subtle visual and chime cue emitted shortly before the **Pause Budget** reaches zero to nudge peripheral awareness without interrupting silent thought.
+_Avoid_: Early alarm, warning ping
+
+**Check-In**:
+A varied metacognitive spoken prompt asking the learner to summarize, connect ideas, or name a blocker when silence triggers the first vocal **Nudge**.
+_Avoid_: Generic prompt, nagging message
+
 **Grace Period**:
 The initial **Pause Budget** granted at the start of a **Session** so the learner can read their first material before speaking.
 _Avoid_: Warmup, head start, initial delay

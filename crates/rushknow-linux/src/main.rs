@@ -10,7 +10,7 @@ use std::fs;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use gtk4::glib;
@@ -18,9 +18,9 @@ use gtk4::prelude::*;
 use gtk4::Application;
 use rushknow_core::config::{OverlayPosition, TranscriptionConfig};
 use rushknow_core::preset::Preset;
-use rushknow_core::{Session, SessionEvent, SessionState};
+use rushknow_core::{NudgeTone, Session, SessionEvent, SessionState, VadSignal};
 
-use audio::{detect_pipewire_aec_status, AecStatus, MicCapture, NudgePlayer, VadEngine};
+use audio::{detect_pipewire_aec_status, AecStatus, MicCapture, NudgePlayer, VadEngine, VadPollOutcome};
 use ipc::{send_command, IpcCommand, IpcServer};
 use transcript::{open_path_in_system, resolve_transcripts_dir};
 use transcript_controller::TranscriptController;
@@ -46,6 +46,11 @@ struct Cli {
 enum CliCommand {
     /// Démarre, met en pause ou reprend la session en cours
     Toggle,
+    /// Ouvre une fenêtre de réflexion silencieuse bornée
+    Think {
+        /// Durée en secondes (par défaut selon le preset actif)
+        seconds: Option<u64>,
+    },
     /// Met la session active en pause
     Pause,
     /// Arrête la session en cours
@@ -60,6 +65,7 @@ impl From<CliCommand> for IpcCommand {
     fn from(value: CliCommand) -> Self {
         match value {
             CliCommand::Toggle => IpcCommand::Toggle,
+            CliCommand::Think { seconds } => IpcCommand::Think(seconds),
             CliCommand::Pause => IpcCommand::Pause,
             CliCommand::Stop => IpcCommand::Stop,
             CliCommand::Status => IpcCommand::Status,
@@ -86,7 +92,11 @@ struct AppState {
 impl AppState {
     fn new(mute_flag: Arc<AtomicBool>) -> Self {
         let config = config_store::load_config();
-        let session = Session::new(config.preset);
+        let runtime_seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5255_5348_4B4E_4F57);
+        let session = Session::new_with_seed(config.preset, runtime_seed);
         let player = NudgePlayer::new(Arc::clone(&mute_flag));
         let transcript = TranscriptController::new(&config.transcription);
 
@@ -95,7 +105,8 @@ impl AppState {
                 let info = cap.mic_info().clone();
                 let aec = cap.aec_status().clone();
                 let buffer = cap.sample_buffer();
-                let vad = VadEngine::from_buffer(buffer, Arc::clone(&mute_flag));
+                let mut vad = VadEngine::from_buffer(buffer, Arc::clone(&mute_flag));
+                vad.set_barge_in_enabled(aec.is_active());
                 let diag = build_diagnostics(
                     &aec,
                     format!(
@@ -137,7 +148,10 @@ impl AppState {
                     .on_revision_started(&self.config.transcription, self.session.preset());
                 self.refresh_transcript_window();
             }
-            SessionState::Listening | SessionState::Speaking | SessionState::Nudging => {
+            SessionState::Listening
+            | SessionState::Speaking
+            | SessionState::Thinking
+            | SessionState::Nudging => {
                 self.pause();
                 return;
             }
@@ -148,7 +162,19 @@ impl AppState {
         self.refresh_overlay();
     }
 
+    fn think(&mut self, seconds: Option<u64>) {
+        self.player.stop();
+        if self.session.state() == SessionState::Idle {
+            self.transcript
+                .on_revision_started(&self.config.transcription, self.session.preset());
+            self.refresh_transcript_window();
+        }
+        self.session.start_thinking(seconds.map(Duration::from_secs));
+        self.refresh_overlay();
+    }
+
     fn pause(&mut self) {
+        self.player.stop();
         self.session.pause();
         self.transcript
             .flush_pending_segment(&self.config.transcription);
@@ -156,6 +182,7 @@ impl AppState {
     }
 
     fn stop(&mut self) {
+        self.player.stop();
         self.session.stop();
         self.transcript.finish_session(&self.config.transcription);
         self.refresh_overlay();
@@ -163,6 +190,7 @@ impl AppState {
 
     fn shutdown(&mut self) {
         self.quitting = true;
+        self.player.stop();
         self.session.stop();
         self.transcript.shutdown(&self.config.transcription);
         self.capture.take();
@@ -212,6 +240,7 @@ impl AppState {
             SessionState::Idle => "idle",
             SessionState::Listening => "listening",
             SessionState::Speaking => "speaking",
+            SessionState::Thinking => "thinking",
             SessionState::Nudging => "nudging",
             SessionState::Paused => "paused",
         };
@@ -222,11 +251,23 @@ impl AppState {
         } else {
             "off"
         };
-        format!(
-            "state={state} preset={} budget={remaining:.1}s ({ratio}%) nudges={} transcript={transcript}",
+        let mut line = format!(
+            "state={state} preset={} budget={remaining:.1}s ({ratio}%)",
             self.session.preset().label(),
+        );
+        let reserve = self.session.thinking_reserve().as_secs_f64();
+        if reserve > 0.0 {
+            line.push_str(&format!(" reserve={reserve:.1}s"));
+        }
+        if self.session.state() == SessionState::Thinking {
+            let think_secs = self.session.thinking_remaining().as_secs_f64().ceil() as u64;
+            line.push_str(&format!(" think={think_secs}s"));
+        }
+        line.push_str(&format!(
+            " nudges={} transcript={transcript}",
             self.session.nudge_count()
-        )
+        ));
+        line
     }
 
     fn tick(&mut self) {
@@ -239,20 +280,37 @@ impl AppState {
         }
 
         if self.session.is_active() {
-            let (signal, samples) = self.vad.poll_with_samples();
+            let (signal, samples) = match self.vad.poll_with_barge_in() {
+                VadPollOutcome::Normal(signal, samples) => (signal, samples),
+                VadPollOutcome::Muted => (VadSignal::Muted, Vec::new()),
+                VadPollOutcome::BargeIn(samples) => {
+                    self.player.stop();
+                    (VadSignal::Speech, samples)
+                }
+            };
             self.transcript
                 .on_audio_tick(dt, &samples, signal, &self.config.transcription);
 
             let events = self.session.tick(dt, signal);
             for event in events {
-                if let SessionEvent::Nudge(nudge) = event {
-                    self.transcript.record_nudge();
-                    self.player.play_nudge(nudge.tone);
+                match event {
+                    SessionEvent::PreAlert => {
+                        self.player.play_nudge(NudgeTone::PreAlert);
+                    }
+                    SessionEvent::Nudge(nudge) => {
+                        self.transcript.record_nudge();
+                        self.player.play_nudge(nudge.tone);
+                    }
+                    SessionEvent::AutoPaused => {
+                        self.transcript
+                            .flush_pending_segment(&self.config.transcription);
+                    }
+                    _ => {}
                 }
             }
         } else {
             // Drain any stale audio while idle or paused without running transitions.
-            let _ = self.vad.poll_with_samples();
+            let _ = self.vad.poll_with_barge_in();
         }
 
         self.refresh_overlay();
@@ -270,12 +328,24 @@ impl AppState {
         let state = self.session.state();
         let momentum = self.session.burst_momentum();
         let in_burst = self.session.is_in_speech_burst();
+        let is_pre_alert = self.session.is_pre_alert();
+        let thinking_remaining = (state == SessionState::Thinking)
+            .then(|| self.session.thinking_remaining());
+        let thinking_progress = self.session.thinking_progress();
         if let Some(overlay) = &self.overlay {
-            overlay.update(state, momentum, in_burst);
+            overlay.update(state, momentum, in_burst, is_pre_alert, thinking_remaining);
         }
         if let Some(settings) = &self.settings_window {
             if settings.is_visible() {
-                settings.update_session(state, self.session.fill_ratio(), momentum, in_burst);
+                settings.update_session(
+                    state,
+                    self.session.fill_ratio(),
+                    momentum,
+                    in_burst,
+                    is_pre_alert,
+                    thinking_remaining,
+                    thinking_progress,
+                );
                 settings.update_transcript_indicator(
                     self.transcript.indicator_state(&self.config.transcription),
                 );
@@ -362,6 +432,10 @@ fn main() -> std::process::ExitCode {
             let state = Rc::clone(&state_for_activate);
             Rc::new(move || state.borrow_mut().toggle())
         };
+        let on_think: Rc<dyn Fn()> = {
+            let state = Rc::clone(&state_for_activate);
+            Rc::new(move || state.borrow_mut().think(None))
+        };
         let on_stop: Rc<dyn Fn()> = {
             let state = Rc::clone(&state_for_activate);
             Rc::new(move || state.borrow_mut().stop())
@@ -402,6 +476,7 @@ fn main() -> std::process::ExitCode {
         let on_maximize = {
             let state = Rc::clone(&state_for_activate);
             let on_toggle = Rc::clone(&on_toggle);
+            let on_think = Rc::clone(&on_think);
             let on_stop = Rc::clone(&on_stop);
             let on_open_transcript = Rc::clone(&on_transcript);
             let app_weak = app.downgrade();
@@ -413,11 +488,16 @@ fn main() -> std::process::ExitCode {
                 if let Some(win) = &state.borrow().settings_window {
                     if win.is_visible() {
                         let s = state.borrow();
+                        let st = s.session.state();
                         win.update_session(
-                            s.session.state(),
+                            st,
                             s.session.fill_ratio(),
                             s.session.burst_momentum(),
                             s.session.is_in_speech_burst(),
+                            s.session.is_pre_alert(),
+                            (st == SessionState::Thinking)
+                                .then(|| s.session.thinking_remaining()),
+                            s.session.thinking_progress(),
                         );
                         win.update_transcript_indicator(
                             s.transcript.indicator_state(&s.config.transcription),
@@ -434,17 +514,25 @@ fn main() -> std::process::ExitCode {
                     budget_ratio,
                     burst_momentum,
                     in_speech_burst,
+                    is_pre_alert,
+                    thinking_remaining,
+                    thinking_progress,
                     transcript_indicator,
                 ) = {
                     let s = state.borrow();
+                    let st = s.session.state();
                     (
                         s.session.preset(),
                         s.config.transcription.clone(),
                         s.diagnostics.clone(),
-                        s.session.state(),
+                        st,
                         s.session.fill_ratio(),
                         s.session.burst_momentum(),
                         s.session.is_in_speech_burst(),
+                        s.session.is_pre_alert(),
+                        (st == SessionState::Thinking)
+                            .then(|| s.session.thinking_remaining()),
+                        s.session.thinking_progress(),
                         s.transcript.indicator_state(&s.config.transcription),
                     )
                 };
@@ -458,6 +546,7 @@ fn main() -> std::process::ExitCode {
                     diagnostics,
                     SettingsCallbacks {
                         on_toggle: Rc::clone(&on_toggle),
+                        on_think: Rc::clone(&on_think),
                         on_stop: Rc::clone(&on_stop),
                         on_preset_change: Rc::new(move |new_preset| {
                             state_for_preset.borrow_mut().set_preset(new_preset);
@@ -481,6 +570,9 @@ fn main() -> std::process::ExitCode {
                     budget_ratio,
                     burst_momentum,
                     in_speech_burst,
+                    is_pre_alert,
+                    thinking_remaining,
+                    thinking_progress,
                 );
                 win.update_transcript_indicator(transcript_indicator);
                 state.borrow_mut().settings_window = Some(win);
@@ -492,6 +584,7 @@ fn main() -> std::process::ExitCode {
             initial_pos,
             OverlayCallbacks {
                 on_toggle,
+                on_think,
                 on_maximize,
                 on_quit,
                 on_position_changed,
@@ -538,6 +631,10 @@ fn main() -> std::process::ExitCode {
                             s.toggle();
                             s.status_text()
                         }
+                        IpcCommand::Think(secs) => {
+                            s.think(secs);
+                            s.status_text()
+                        }
                         IpcCommand::Pause => {
                             s.pause();
                             s.status_text()
@@ -574,5 +671,21 @@ mod tests {
         let cli = Cli::try_parse_from(["rushknow", "quit"]).expect("quit should parse");
         assert!(matches!(cli.command, Some(CliCommand::Quit)));
         assert_eq!(IpcCommand::from(cli.command.unwrap()), IpcCommand::Quit);
+    }
+
+    #[test]
+    fn cli_parses_think_subcommand() {
+        let cli_default = Cli::try_parse_from(["rushknow", "think"]).expect("think should parse");
+        assert_eq!(
+            IpcCommand::from(cli_default.command.unwrap()),
+            IpcCommand::Think(None)
+        );
+
+        let cli_secs =
+            Cli::try_parse_from(["rushknow", "think", "90"]).expect("think 90 should parse");
+        assert_eq!(
+            IpcCommand::from(cli_secs.command.unwrap()),
+            IpcCommand::Think(Some(90))
+        );
     }
 }

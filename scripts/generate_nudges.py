@@ -28,11 +28,45 @@ CLIPS: list[tuple[str, str, str]] = [
     # (filename, text, rate)
     ("gentle_01.ogg", "Est-ce que tu es toujours là ?", "-5%"),
     ("gentle_02.ogg", "Prends ton temps, mais pense à reprendre à voix haute.", "-5%"),
+    ("checkin_01.ogg", "Résume en une phrase ce que tu viens de comprendre.", "-5%"),
+    ("checkin_02.ogg", "Quel est le lien avec l'idée précédente ?", "-5%"),
+    ("checkin_03.ogg", "Si tu devais l'expliquer simplement, tu dirais quoi ?", "-5%"),
+    ("checkin_04.ogg", "Qu'est-ce qui te bloque ou reste flou ici ?", "-5%"),
+    ("checkin_05.ogg", "Donne un exemple concret de ce que tu viens de lire.", "-5%"),
+    ("checkin_06.ogg", "Pose le texte des yeux une seconde et reformule avec tes mots.", "-5%"),
+    ("thinking_end_01.ogg", "Ta fenêtre de réflexion est terminée. Qu'en retiens-tu ?", "-5%"),
+    ("thinking_end_02.ogg", "On reprend à voix haute ? Explique ce que tu as digéré.", "-5%"),
     ("insistent_01.ogg", "Tu es toujours concentré ? Reprends ton explication.", "+0%"),
     ("insistent_02.ogg", "On continue sur tes slides ?", "+0%"),
     ("insistent_03.ogg", "Reviens avec moi, explique la suite à voix haute.", "+0%"),
     ("insistent_04.ogg", "C'est le moment de relancer. Dis ce que tu comprends.", "+0%"),
 ]
+
+
+def synthesize_soft_chime(out_dir: Path, ffmpeg_bin: str) -> None:
+    ogg_path = out_dir / "chime_soft.ogg"
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.18*sin(2*PI*528*t)*exp(-6*t)+0.08*sin(2*PI*1056*t)*exp(-9*t):s=24000:d=0.55",
+        "-ac",
+        "1",
+        "-ar",
+        "24000",
+        "-c:a",
+        "libvorbis",
+        "-q:a",
+        "3",
+        str(ogg_path),
+    ]
+    subprocess.run(cmd, check=True)
+    size_kb = ogg_path.stat().st_size / 1024.0
+    print(f"generated {ogg_path.name} ({size_kb:.1f} KiB): soft pre-alert chime")
 
 
 async def synthesize_clip(
@@ -87,6 +121,7 @@ async def main() -> int:
         return 1
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    synthesize_soft_chime(args.out_dir, ffmpeg_bin)
     for filename, text, rate in CLIPS:
         await synthesize_clip(args.voice, filename, text, rate, args.out_dir, ffmpeg_bin)
     return 0

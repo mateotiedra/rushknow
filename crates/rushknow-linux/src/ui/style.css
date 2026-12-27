@@ -19,8 +19,15 @@ window.rushknow-overlay-window.background {
 
 .rushknow-overlay:hover,
 .rushknow-overlay.is-hovered,
+.rushknow-overlay.is-pre-alert,
 .rushknow-overlay.state-nudging {
     opacity: 1.0;
+}
+
+.rushknow-overlay.is-pre-alert {
+    opacity: 0.9;
+    border-color: rgba(251, 191, 36, 0.85);
+    box-shadow: 0 0 10px rgba(251, 191, 36, 0.28);
 }
 
 .rushknow-overlay.state-idle {
@@ -47,6 +54,11 @@ window.rushknow-overlay-window.background {
     opacity: 0.85;
     border-color: rgba(34, 197, 94, 0.95);
     box-shadow: 0 0 10px rgba(34, 197, 94, 0.35);
+}
+
+.rushknow-overlay.state-thinking {
+    opacity: 0.72;
+    border-color: rgba(187, 154, 247, 0.75);
 }
 
 .rushknow-overlay.state-nudging {
@@ -138,6 +150,10 @@ window.rushknow-drag-canvas.background {
     background-color: #22c55e;
 }
 
+.state-thinking .rushknow-state-dot {
+    background-color: #bb9af7;
+}
+
 .state-nudging .rushknow-state-dot {
     background-color: #f7768e;
 }
@@ -180,6 +196,10 @@ window.rushknow-drag-canvas.background {
 
 .state-speaking.momentum-surge .rushknow-budget progress {
     background-color: #22c55e;
+}
+
+.state-thinking .rushknow-budget progress {
+    background-color: #bb9af7;
 }
 
 .state-nudging .rushknow-budget progress {
@@ -229,6 +249,16 @@ window.rushknow-drag-canvas.background {
     background: rgba(247, 118, 142, 0.3);
 }
 
+.rushknow-btn-think {
+    background: rgba(187, 154, 247, 0.16);
+    border-color: rgba(187, 154, 247, 0.38);
+}
+
+.rushknow-btn-think:hover {
+    background: rgba(187, 154, 247, 0.3);
+    border-color: rgba(187, 154, 247, 0.65);
+}
+
 .rushknow-session-state-label {
     font-size: 13px;
     font-weight: 600;
@@ -237,6 +267,15 @@ window.rushknow-drag-canvas.background {
 
 .rushknow-session-card.state-nudging {
     border-color: rgba(247, 118, 142, 0.75);
+}
+
+.rushknow-session-card.is-pre-alert {
+    border-color: rgba(251, 191, 36, 0.85);
+    box-shadow: 0 0 10px rgba(251, 191, 36, 0.22);
+}
+
+.rushknow-session-card.state-thinking {
+    border-color: rgba(187, 154, 247, 0.72);
 }
 
 .rushknow-session-card.state-speaking.momentum-warming {

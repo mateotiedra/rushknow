@@ -17,8 +17,8 @@ use rushknow_core::preset::Preset;
 use rushknow_core::session::SessionState;
 
 use super::{
-    apply_momentum_class, apply_session_state_class, momentum_css_class, session_ui_state,
-    TranscriptIndicatorState,
+    apply_momentum_class, apply_pre_alert_class, apply_session_state_class, momentum_css_class,
+    session_ui_state, TranscriptIndicatorState,
 };
 use crate::transcript::client::check_server_connection;
 use crate::transcript::default_transcripts_dir;
@@ -45,6 +45,7 @@ impl Default for AudioDiagnostics {
 #[derive(Clone)]
 pub struct SettingsCallbacks {
     pub on_toggle: Rc<dyn Fn()>,
+    pub on_think: Rc<dyn Fn()>,
     pub on_stop: Rc<dyn Fn()>,
     pub on_preset_change: Rc<dyn Fn(Preset)>,
     pub on_transcription_change: Rc<dyn Fn(TranscriptionConfig)>,
@@ -130,6 +131,16 @@ impl SettingsWindow {
             toggle_btn.connect_clicked(move |_| (on_toggle)());
         }
         controls_row.append(&toggle_btn);
+
+        let think_btn = Button::with_label("💭 Réfléchir");
+        think_btn.add_css_class("rushknow-btn");
+        think_btn.add_css_class("rushknow-btn-think");
+        think_btn.set_tooltip_text(Some("Ouvrir une fenêtre de réflexion silencieuse"));
+        {
+            let on_think = Rc::clone(&callbacks.on_think);
+            think_btn.connect_clicked(move |_| (on_think)());
+        }
+        controls_row.append(&think_btn);
 
         let stop_btn = Button::with_label("■ Arrêter");
         stop_btn.add_css_class("rushknow-btn");
@@ -306,23 +317,39 @@ impl SettingsWindow {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_session(
         &self,
         state: SessionState,
         budget_ratio: f64,
         burst_momentum: f64,
         in_speech_burst: bool,
+        is_pre_alert: bool,
+        thinking_remaining: Option<Duration>,
+        thinking_progress: f64,
     ) {
         let meta = session_ui_state(state);
         apply_session_state_class(&self.session_card, meta.css_class);
+        apply_pre_alert_class(&self.session_card, is_pre_alert);
         apply_momentum_class(
             &self.session_card,
             momentum_css_class(state, burst_momentum, in_speech_burst),
         );
-        self.state_label.set_text(meta.label);
+        if state == SessionState::Thinking {
+            if let Some(remaining) = thinking_remaining {
+                let secs = remaining.as_secs_f64().ceil() as u64;
+                self.state_label.set_text(&format!("Réflexion ({secs} s)"));
+            } else {
+                self.state_label.set_text(meta.label);
+            }
+            self.budget_bar
+                .set_fraction(thinking_progress.clamp(0.0, 1.0));
+        } else {
+            self.state_label.set_text(meta.label);
+            self.budget_bar.set_fraction(budget_ratio.clamp(0.0, 1.0));
+        }
         self.toggle_btn.set_label(meta.menu_toggle_label);
         self.stop_btn.set_sensitive(meta.stop_enabled);
-        self.budget_bar.set_fraction(budget_ratio.clamp(0.0, 1.0));
     }
 
     pub fn update_transcript_indicator(&self, state: TranscriptIndicatorState) {
@@ -626,13 +653,13 @@ fn set_status(label: &Label, text: &str, is_error: bool) {
 fn preset_description(preset: Preset) -> &'static str {
     match preset {
         Preset::Strict => {
-            "Strict : 5 s de parole continue pour remplir, plafond 15 s, relances fréquentes."
+            "Strict : base 15 s (+15 s réserve), réflexion 45 s, check-ins rapprochés."
         }
         Preset::Normal => {
-            "Normal : 4 s de parole continue pour remplir, plafond 20 s, équilibre recommandé."
+            "Normal : base 20 s (+25 s réserve), réflexion 60 s, équilibre recommandé."
         }
         Preset::Souple => {
-            "Souple : 3 s de parole continue pour remplir, plafond 25 s, relances espacées."
+            "Souple : base 25 s (+35 s réserve), réflexion 90 s, check-ins espacés."
         }
     }
 }

@@ -11,6 +11,7 @@ use crate::preset::PresetConfig;
 pub struct PauseBudget {
     config: PresetConfig,
     remaining: Duration,
+    thinking_reserve: Duration,
     speech_streak: Duration,
     silence_gap: Duration,
     in_speech_burst: bool,
@@ -23,6 +24,7 @@ impl PauseBudget {
         Self {
             config,
             remaining: initial,
+            thinking_reserve: Duration::ZERO,
             speech_streak: Duration::ZERO,
             silence_gap: Duration::ZERO,
             in_speech_burst: false,
@@ -39,6 +41,23 @@ impl PauseBudget {
 
     pub fn max_budget(&self) -> Duration {
         self.config.max_budget
+    }
+
+    pub fn thinking_reserve(&self) -> Duration {
+        self.thinking_reserve
+    }
+
+    pub fn effective_ceiling(&self) -> Duration {
+        self.config.max_budget.saturating_add(self.thinking_reserve)
+    }
+
+    /// Normalized bonus reserve ratio relative to `max_thinking_reserve`, clamped to `0.0..=1.0`.
+    pub fn reserve_ratio(&self) -> f64 {
+        let max_secs = self.config.max_thinking_reserve.as_secs_f64();
+        if max_secs <= 0.0 {
+            return 0.0;
+        }
+        (self.thinking_reserve.as_secs_f64() / max_secs).clamp(0.0, 1.0)
     }
 
     /// Normalized remaining budget ratio clamped to `0.0..=1.0`.
@@ -71,16 +90,49 @@ impl PauseBudget {
         (self.speech_streak.as_secs_f64() / full_secs).clamp(0.0, 1.0)
     }
 
-    /// Updates preset parameters, clamping remaining budget to the new ceiling.
+    /// Updates preset parameters, clamping reserve and remaining budget to the new ceiling.
     pub fn set_config(&mut self, config: PresetConfig) {
         self.config = config;
-        self.remaining = self.remaining.min(config.max_budget);
+        self.thinking_reserve = self.thinking_reserve.min(config.max_thinking_reserve);
+        self.remaining = self.remaining.min(self.effective_ceiling());
     }
 
-    /// Resets the budget to the preset's grace period and clears speech streak tracking.
+    /// Resets the budget to the preset's grace period and clears reserve and speech streak tracking.
     pub fn reset_to_grace_period(&mut self) {
+        self.thinking_reserve = Duration::ZERO;
         self.remaining = self.config.grace_period.min(self.config.max_budget);
         self.reset_speech_streak();
+    }
+
+    /// Clears any earned bonus thinking reserve and clamps remaining budget to the base ceiling.
+    pub fn reset_thinking_reserve(&mut self) {
+        self.thinking_reserve = Duration::ZERO;
+        self.remaining = self.remaining.min(self.config.max_budget);
+    }
+
+    /// Immediately depletes remaining budget, bonus reserve, and speech streak.
+    pub fn deplete(&mut self) {
+        self.remaining = Duration::ZERO;
+        self.thinking_reserve = Duration::ZERO;
+        self.reset_speech_streak();
+    }
+
+    /// Decays an active speech streak during a silent interval without draining remaining budget.
+    pub fn decay_speech_streak_only(&mut self, dt: Duration) {
+        if dt.is_zero() || self.speech_streak.is_zero() {
+            return;
+        }
+        self.silence_gap = self.silence_gap.saturating_add(dt);
+        if self.silence_gap <= self.config.pause_tolerance {
+            let decay_secs = dt.as_secs_f64() * self.config.streak_decay_rate.max(0.0);
+            let decay = Duration::from_secs_f64(decay_secs);
+            self.speech_streak = self.speech_streak.saturating_sub(decay);
+            if self.speech_streak.is_zero() {
+                self.reset_speech_streak();
+            }
+        } else {
+            self.reset_speech_streak();
+        }
     }
 
     /// Clears the continuous speech warmup streak without altering remaining budget.
@@ -144,12 +196,19 @@ impl PauseBudget {
             }
             let excess = self.silence_gap.saturating_sub(self.config.pause_tolerance);
             self.reset_speech_streak();
-            self.remaining = self.remaining.saturating_sub(excess);
+            self.drain_remaining(excess);
             return self.is_depleted();
         }
 
-        self.remaining = self.remaining.saturating_sub(dt);
+        self.drain_remaining(dt);
         self.is_depleted()
+    }
+
+    fn drain_remaining(&mut self, amount: Duration) {
+        self.remaining = self.remaining.saturating_sub(amount);
+        self.thinking_reserve = self
+            .thinking_reserve
+            .min(self.remaining.saturating_sub(self.config.max_budget));
     }
 
     /// Restores the budget to at least `recovery_floor` (clamped to `max_budget`).
@@ -203,12 +262,20 @@ impl PauseBudget {
                 (k * k.exp()) / (k.exp() - 1.0)
             };
             gain_secs += max_secs * peak_slope * (tail_secs / span);
+
+            let reserve_gain = Duration::from_secs_f64(
+                (tail_secs * self.config.reserve_earn_rate.max(0.0)).max(0.0),
+            );
+            self.thinking_reserve = self
+                .thinking_reserve
+                .saturating_add(reserve_gain)
+                .min(self.config.max_thinking_reserve);
         }
 
         let gain = Duration::from_secs_f64(gain_secs.max(0.0));
         self.remaining = self
             .remaining
             .saturating_add(gain)
-            .min(self.config.max_budget);
+            .min(self.effective_ceiling());
     }
 }

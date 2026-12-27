@@ -8,7 +8,7 @@ pub mod vad;
 
 pub use budget::PauseBudget;
 pub use config::{AppConfig, OverlayEdge, OverlayPosition, TranscriptionConfig};
-pub use nudge::{NudgeEvent, NudgePolicy, NudgeTone};
+pub use nudge::{NudgeEvent, NudgePolicy, NudgeTickOutcome, NudgeTone};
 pub use preset::{Preset, PresetConfig};
 pub use session::{Session, SessionEvent, SessionState};
 pub use transcript::{encode_wav_pcm16, AudioSegment, SegmenterConfig, SpeechSegmenter};

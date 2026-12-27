@@ -38,6 +38,12 @@ impl Preset {
                 max_budget: Duration::from_secs(15),
                 recovery_floor: Duration::from_secs(2),
                 nudge_interval: Duration::from_secs(8),
+                max_thinking_reserve: Duration::from_secs(15),
+                reserve_earn_rate: 0.75,
+                pre_alert_lead: Duration::from_secs(3),
+                default_thinking_window: Duration::from_secs(45),
+                max_nudges_before_auto_pause: 5,
+                nudge_jitter_ratio: 0.20,
             },
             Preset::Normal => PresetConfig {
                 grace_period: Duration::from_secs(20),
@@ -49,6 +55,12 @@ impl Preset {
                 max_budget: Duration::from_secs(20),
                 recovery_floor: Duration::from_secs(3),
                 nudge_interval: Duration::from_secs(12),
+                max_thinking_reserve: Duration::from_secs(25),
+                reserve_earn_rate: 1.0,
+                pre_alert_lead: Duration::from_secs(4),
+                default_thinking_window: Duration::from_secs(60),
+                max_nudges_before_auto_pause: 4,
+                nudge_jitter_ratio: 0.20,
             },
             Preset::Souple => PresetConfig {
                 grace_period: Duration::from_secs(25),
@@ -60,6 +72,12 @@ impl Preset {
                 max_budget: Duration::from_secs(25),
                 recovery_floor: Duration::from_secs(4),
                 nudge_interval: Duration::from_secs(18),
+                max_thinking_reserve: Duration::from_secs(35),
+                reserve_earn_rate: 1.25,
+                pre_alert_lead: Duration::from_secs(5),
+                default_thinking_window: Duration::from_secs(90),
+                max_nudges_before_auto_pause: 4,
+                nudge_jitter_ratio: 0.20,
             },
         }
     }
@@ -88,6 +106,18 @@ pub struct PresetConfig {
     pub max_budget: Duration,
     /// Minimum pause budget restored when a speech burst begins after a nudge.
     pub recovery_floor: Duration,
-    /// Interval between repeated nudges until speech resumes or the session pauses or stops.
+    /// Base interval between repeated nudges before progressive backoff and jitter.
     pub nudge_interval: Duration,
+    /// Maximum bonus silence ceiling earned above `max_budget` through sustained speech.
+    pub max_thinking_reserve: Duration,
+    /// Multiplier for how quickly sustained speech past `full_burst_duration` earns reserve.
+    pub reserve_earn_rate: f64,
+    /// Lead time before depletion when a subtle visual and chime pre-alert is emitted.
+    pub pre_alert_lead: Duration,
+    /// Default duration granted when entering an explicit thinking window.
+    pub default_thinking_window: Duration,
+    /// Maximum number of nudges in an episode before auto-pausing the session.
+    pub max_nudges_before_auto_pause: u32,
+    /// Symmetric jitter fraction applied to nudge intervals to prevent habituation.
+    pub nudge_jitter_ratio: f64,
 }

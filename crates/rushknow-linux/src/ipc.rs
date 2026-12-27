@@ -9,6 +9,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcCommand {
     Toggle,
+    Think(Option<u64>),
     Pause,
     Stop,
     Status,
@@ -16,23 +17,35 @@ pub enum IpcCommand {
 }
 
 impl IpcCommand {
-    pub fn as_str(self) -> &'static str {
+    pub fn format(self) -> String {
         match self {
-            IpcCommand::Toggle => "toggle",
-            IpcCommand::Pause => "pause",
-            IpcCommand::Stop => "stop",
-            IpcCommand::Status => "status",
-            IpcCommand::Quit => "quit",
+            IpcCommand::Toggle => "toggle".to_string(),
+            IpcCommand::Think(None) => "think".to_string(),
+            IpcCommand::Think(Some(secs)) => format!("think {secs}"),
+            IpcCommand::Pause => "pause".to_string(),
+            IpcCommand::Stop => "stop".to_string(),
+            IpcCommand::Status => "status".to_string(),
+            IpcCommand::Quit => "quit".to_string(),
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "toggle" => Some(Self::Toggle),
-            "pause" => Some(Self::Pause),
-            "stop" => Some(Self::Stop),
-            "status" => Some(Self::Status),
-            "quit" => Some(Self::Quit),
+        let mut parts = raw.split_whitespace();
+        let cmd = parts.next()?;
+        match cmd {
+            "toggle" if parts.next().is_none() => Some(Self::Toggle),
+            "think" => match parts.next() {
+                None => Some(Self::Think(None)),
+                Some(arg) if parts.next().is_none() => {
+                    let secs = arg.parse::<u64>().ok()?;
+                    Some(Self::Think(Some(secs)))
+                }
+                _ => None,
+            },
+            "pause" if parts.next().is_none() => Some(Self::Pause),
+            "stop" if parts.next().is_none() => Some(Self::Stop),
+            "status" if parts.next().is_none() => Some(Self::Status),
+            "quit" if parts.next().is_none() => Some(Self::Quit),
             _ => None,
         }
     }
@@ -153,7 +166,7 @@ pub fn send_command_at(path: &Path, command: IpcCommand) -> io::Result<String> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    writeln!(stream, "{}", command.as_str())?;
+    writeln!(stream, "{}", command.format())?;
     stream.flush()?;
 
     let mut reader = BufReader::new(stream);
@@ -169,11 +182,21 @@ mod tests {
     #[test]
     fn parse_known_commands() {
         assert_eq!(IpcCommand::parse("toggle\n"), Some(IpcCommand::Toggle));
+        assert_eq!(IpcCommand::parse("think"), Some(IpcCommand::Think(None)));
+        assert_eq!(
+            IpcCommand::parse("think 90\n"),
+            Some(IpcCommand::Think(Some(90)))
+        );
+        assert_eq!(IpcCommand::Think(None).format(), "think");
+        assert_eq!(IpcCommand::Think(Some(90)).format(), "think 90");
+        assert_eq!(IpcCommand::parse("think -5"), None);
+        assert_eq!(IpcCommand::parse("think abc"), None);
+        assert_eq!(IpcCommand::parse("think 10 extra"), None);
         assert_eq!(IpcCommand::parse("pause"), Some(IpcCommand::Pause));
         assert_eq!(IpcCommand::parse("stop "), Some(IpcCommand::Stop));
         assert_eq!(IpcCommand::parse("status"), Some(IpcCommand::Status));
         assert_eq!(IpcCommand::parse("quit"), Some(IpcCommand::Quit));
-        assert_eq!(IpcCommand::Quit.as_str(), "quit");
+        assert_eq!(IpcCommand::Quit.format(), "quit");
         assert_eq!(IpcCommand::parse("unknown"), None);
     }
 

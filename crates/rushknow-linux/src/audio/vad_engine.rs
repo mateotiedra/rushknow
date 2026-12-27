@@ -17,6 +17,26 @@ const DEFAULT_SPEECH_THRESHOLD: f32 = 0.5;
 /// Small hangover (8 * 16 ms = 128 ms) to avoid syllable-gap flickering.
 const DEFAULT_HANGOVER_FRAMES: u32 = 8;
 
+/// Stricter speech threshold while nudges play so residual echo cannot trigger barge-in.
+const BARGE_IN_SPEECH_THRESHOLD: f32 = 0.65;
+
+/// Sustained speech required to interrupt a playing nudge (12 * 16 ms = 192 ms).
+const BARGE_IN_CONFIRM_FRAMES: u32 = 12;
+
+/// Allows tiny inter-syllable dips during barge-in confirmation.
+const BARGE_IN_SILENCE_TOLERANCE: u32 = 2;
+
+/// Rolling 500 ms buffer kept during barge-in confirmation so STT receives the start.
+const MAX_BARGE_IN_BUFFER_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 2;
+
+/// Result of polling [`VadEngine`] with optional AEC-backed voice barge-in detection.
+#[derive(Debug, PartialEq)]
+pub enum VadPollOutcome {
+    Normal(VadSignal, Vec<f32>),
+    Muted,
+    BargeIn(Vec<f32>),
+}
+
 /// Pure local acoustic Voice Activity Detector backed by `earshot`.
 pub struct AcousticVad {
     detector: Box<Detector>,
@@ -96,18 +116,48 @@ impl AcousticVad {
             VadSignal::Silence
         }
     }
+
+    /// Evaluates complete 256-sample frames and returns valid speech probability scores
+    /// without mutating `speech_active` or hangover state.
+    pub fn evaluate_frame_scores(&mut self, samples: &[f32]) -> Vec<f32> {
+        for &sample in samples {
+            self.pending.push(sample.clamp(-1.0, 1.0));
+        }
+
+        let mut scores = Vec::new();
+        let mut offset = 0;
+        while offset + FRAME_LEN <= self.pending.len() {
+            let frame = &self.pending[offset..offset + FRAME_LEN];
+            let score = self.detector.predict_f32(frame);
+            if score >= 0.0 {
+                self.last_score = score;
+                scores.push(score);
+            }
+            offset += FRAME_LEN;
+        }
+        if offset > 0 {
+            self.pending.drain(..offset);
+        }
+        scores
+    }
 }
 
 /// Platform `VadPort` implementation combining `AcousticVad` with an atomic mute gate.
 ///
 /// While `mute_flag` is `true` (for example during nudge playback), `poll()` clears
 /// stale audio and returns [`VadSignal::Muted`] so Rushknow never triggers on its own voice.
+/// When PipeWire AEC is active, `poll_with_barge_in()` can detect sustained user speech
+/// above a stricter threshold to interrupt nudge playback immediately.
 pub struct VadEngine {
     vad: AcousticVad,
     mute_flag: Arc<AtomicBool>,
     source_buffer: Option<Arc<Mutex<VecDeque<f32>>>>,
     scratch: Vec<f32>,
     was_muted: bool,
+    barge_in_enabled: bool,
+    barge_in_speech_frames: u32,
+    barge_in_silence_frames: u32,
+    barge_in_samples: VecDeque<f32>,
 }
 
 impl VadEngine {
@@ -119,6 +169,10 @@ impl VadEngine {
             source_buffer: None,
             scratch: Vec::with_capacity(FRAME_LEN * 4),
             was_muted: false,
+            barge_in_enabled: false,
+            barge_in_speech_frames: 0,
+            barge_in_silence_frames: 0,
+            barge_in_samples: VecDeque::with_capacity(MAX_BARGE_IN_BUFFER_SAMPLES),
         }
     }
 
@@ -133,6 +187,17 @@ impl VadEngine {
             source_buffer: Some(source_buffer),
             scratch: Vec::with_capacity(FRAME_LEN * 4),
             was_muted: false,
+            barge_in_enabled: false,
+            barge_in_speech_frames: 0,
+            barge_in_silence_frames: 0,
+            barge_in_samples: VecDeque::with_capacity(MAX_BARGE_IN_BUFFER_SAMPLES),
+        }
+    }
+
+    pub fn set_barge_in_enabled(&mut self, enabled: bool) {
+        self.barge_in_enabled = enabled;
+        if !enabled {
+            self.reset_barge_in();
         }
     }
 
@@ -162,6 +227,7 @@ impl VadEngine {
 
         if self.was_muted {
             self.was_muted = false;
+            self.reset_barge_in();
             self.vad.reset();
         }
 
@@ -177,8 +243,83 @@ impl VadEngine {
         (signal, samples)
     }
 
+    /// Polls audio and, when muted with AEC-backed barge-in enabled, detects sustained
+    /// user speech so Rushknow can stop speaking immediately.
+    pub fn poll_with_barge_in(&mut self) -> VadPollOutcome {
+        if self.is_muted() {
+            if !self.barge_in_enabled {
+                self.was_muted = true;
+                self.discard_pending_audio();
+                return VadPollOutcome::Muted;
+            }
+
+            if !self.was_muted {
+                self.was_muted = true;
+                self.reset_barge_in();
+                self.vad.reset();
+            }
+
+            if let Some(buf) = &self.source_buffer {
+                if let Ok(mut queue) = buf.lock() {
+                    self.scratch.extend(queue.drain(..));
+                }
+            }
+            let drained = std::mem::take(&mut self.scratch);
+            self.scratch.reserve(FRAME_LEN * 4);
+
+            self.push_barge_in_samples(&drained);
+            let scores = self.vad.evaluate_frame_scores(&drained);
+            if self.update_barge_in_scores(&scores) {
+                let captured = self.barge_in_samples.drain(..).collect();
+                self.reset_barge_in();
+                self.was_muted = false;
+                self.vad.speech_active = true;
+                self.vad.hangover_remaining = self.vad.hangover_frames;
+                return VadPollOutcome::BargeIn(captured);
+            }
+            return VadPollOutcome::Muted;
+        }
+
+        let (signal, samples) = self.poll_with_samples();
+        VadPollOutcome::Normal(signal, samples)
+    }
+
+    fn push_barge_in_samples(&mut self, samples: &[f32]) {
+        self.barge_in_samples.extend(samples.iter().copied());
+        if self.barge_in_samples.len() > MAX_BARGE_IN_BUFFER_SAMPLES {
+            let excess = self.barge_in_samples.len() - MAX_BARGE_IN_BUFFER_SAMPLES;
+            self.barge_in_samples.drain(..excess);
+        }
+    }
+
+    fn update_barge_in_scores(&mut self, scores: &[f32]) -> bool {
+        for &score in scores {
+            if score >= BARGE_IN_SPEECH_THRESHOLD {
+                self.barge_in_speech_frames = self.barge_in_speech_frames.saturating_add(1);
+                self.barge_in_silence_frames = 0;
+                if self.barge_in_speech_frames >= BARGE_IN_CONFIRM_FRAMES {
+                    return true;
+                }
+            } else {
+                self.barge_in_silence_frames = self.barge_in_silence_frames.saturating_add(1);
+                if self.barge_in_silence_frames > BARGE_IN_SILENCE_TOLERANCE {
+                    self.barge_in_speech_frames = 0;
+                    self.barge_in_samples.clear();
+                }
+            }
+        }
+        false
+    }
+
+    fn reset_barge_in(&mut self) {
+        self.barge_in_speech_frames = 0;
+        self.barge_in_silence_frames = 0;
+        self.barge_in_samples.clear();
+    }
+
     fn discard_pending_audio(&mut self) {
         self.scratch.clear();
+        self.reset_barge_in();
         if let Some(buf) = &self.source_buffer {
             if let Ok(mut queue) = buf.lock() {
                 queue.clear();
@@ -237,5 +378,39 @@ mod tests {
         assert_eq!(sig_muted, VadSignal::Muted);
         assert!(drained_muted.is_empty());
         assert!(buffer.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn poll_with_barge_in_muted_without_aec_discards_audio() {
+        let mute = Arc::new(AtomicBool::new(true));
+        let buffer = Arc::new(Mutex::new(VecDeque::from(vec![0.25f32; FRAME_LEN * 2])));
+        let mut engine = VadEngine::from_buffer(Arc::clone(&buffer), Arc::clone(&mute));
+        assert_eq!(engine.poll_with_barge_in(), VadPollOutcome::Muted);
+        assert!(buffer.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn poll_with_barge_in_ignores_silence_and_confirms_sustained_scores() {
+        let mute = Arc::new(AtomicBool::new(true));
+        let buffer = Arc::new(Mutex::new(VecDeque::from(vec![0.0f32; FRAME_LEN * 14])));
+        let mut engine = VadEngine::from_buffer(Arc::clone(&buffer), Arc::clone(&mute));
+        engine.set_barge_in_enabled(true);
+
+        assert_eq!(engine.poll_with_barge_in(), VadPollOutcome::Muted);
+        assert_eq!(engine.barge_in_speech_frames, 0);
+
+        engine.push_barge_in_samples(&vec![0.3f32; FRAME_LEN * 4]);
+        let mut scores = vec![0.8f32; 5];
+        scores.extend(vec![0.1f32; 3]); // exceeds tolerance -> resets streak
+        assert!(!engine.update_barge_in_scores(&scores));
+        assert_eq!(engine.barge_in_speech_frames, 0);
+        assert!(engine.barge_in_samples.is_empty());
+
+        engine.push_barge_in_samples(&vec![0.4f32; FRAME_LEN * 12]);
+        let mut sustained = vec![0.8f32; 6];
+        sustained.extend(vec![0.2f32; 2]); // within tolerance
+        sustained.extend(vec![0.9f32; 6]); // reaches 12 speech frames
+        assert!(engine.update_barge_in_scores(&sustained));
+        assert_eq!(engine.barge_in_samples.len(), FRAME_LEN * 12);
     }
 }

@@ -2,15 +2,18 @@ pub mod overlay;
 pub mod settings;
 pub mod transcript;
 
+use std::time::Duration;
+
 use gtk4::gdk::Display;
 use gtk4::prelude::WidgetExt;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, STYLE_PROVIDER_PRIORITY_USER};
 use rushknow_core::session::SessionState;
 
-const SESSION_STATE_CLASSES: [&str; 5] = [
+const SESSION_STATE_CLASSES: [&str; 6] = [
     "state-idle",
     "state-listening",
     "state-speaking",
+    "state-thinking",
     "state-nudging",
     "state-paused",
 ];
@@ -80,6 +83,13 @@ pub fn session_ui_state(state: SessionState) -> SessionUiState {
             menu_toggle_label: "⏸ Pause",
             stop_enabled: true,
         },
+        SessionState::Thinking => SessionUiState {
+            css_class: "state-thinking",
+            label: "Réflexion",
+            compact_toggle_icon: "⏸",
+            menu_toggle_label: "⏸ Pause",
+            stop_enabled: true,
+        },
         SessionState::Nudging => SessionUiState {
             css_class: "state-nudging",
             label: "Relance",
@@ -94,6 +104,27 @@ pub fn session_ui_state(state: SessionState) -> SessionUiState {
             menu_toggle_label: "▶ Reprendre",
             stop_enabled: true,
         },
+    }
+}
+
+/// Applies the `is-pre-alert` CSS class idempotently.
+pub fn apply_pre_alert_class(widget: &impl WidgetExt, active: bool) {
+    if active {
+        if !widget.has_css_class("is-pre-alert") {
+            widget.add_css_class("is-pre-alert");
+        }
+    } else if widget.has_css_class("is-pre-alert") {
+        widget.remove_css_class("is-pre-alert");
+    }
+}
+
+/// Formats a remaining thinking window duration concisely for the overlay pill.
+pub fn format_thinking_countdown(remaining: Duration) -> String {
+    let secs = remaining.as_secs_f64().ceil() as u64;
+    if secs >= 60 {
+        format!("{}m{:02}", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -224,6 +255,13 @@ mod tests {
         assert_eq!(speaking.menu_toggle_label, "⏸ Pause");
         assert!(speaking.stop_enabled);
 
+        let thinking = session_ui_state(SessionState::Thinking);
+        assert_eq!(thinking.css_class, "state-thinking");
+        assert_eq!(thinking.label, "Réflexion");
+        assert_eq!(thinking.compact_toggle_icon, "⏸");
+        assert_eq!(thinking.menu_toggle_label, "⏸ Pause");
+        assert!(thinking.stop_enabled);
+
         let nudging = session_ui_state(SessionState::Nudging);
         assert_eq!(nudging.css_class, "state-nudging");
         assert_eq!(nudging.label, "Relance");
@@ -260,5 +298,14 @@ mod tests {
             momentum_css_class(SessionState::Speaking, 1.0, true),
             Some("momentum-surge")
         );
+    }
+
+    #[test]
+    fn formats_thinking_countdown_compactly() {
+        assert_eq!(format_thinking_countdown(Duration::from_secs(0)), "0s");
+        assert_eq!(format_thinking_countdown(Duration::from_millis(4200)), "5s");
+        assert_eq!(format_thinking_countdown(Duration::from_secs(45)), "45s");
+        assert_eq!(format_thinking_countdown(Duration::from_secs(60)), "1m00");
+        assert_eq!(format_thinking_countdown(Duration::from_secs(75)), "1m15");
     }
 }

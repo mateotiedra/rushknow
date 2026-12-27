@@ -128,6 +128,7 @@ impl TranscriptController {
                 session_state,
                 SessionState::Listening
                     | SessionState::Speaking
+                    | SessionState::Thinking
                     | SessionState::Nudging
                     | SessionState::Paused
             )

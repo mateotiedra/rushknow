@@ -8,8 +8,8 @@ use rushknow_core::transcript::{
     format_session_header, prompt_tail,
 };
 use rushknow_core::{
-    AppConfig, NudgeEvent, NudgePolicy, NudgeTone, OverlayEdge, OverlayPosition, PauseBudget,
-    Preset, SegmenterConfig, Session, SessionEvent, SessionState, SpeechSegmenter,
+    AppConfig, NudgeEvent, NudgePolicy, NudgeTickOutcome, NudgeTone, OverlayEdge, OverlayPosition,
+    PauseBudget, Preset, SegmenterConfig, Session, SessionEvent, SessionState, SpeechSegmenter,
     TranscriptionConfig, VadPort, VadSignal,
 };
 
@@ -61,6 +61,18 @@ fn preset_ordering_and_normal_defaults() {
     assert!(strict.nudge_interval < normal.nudge_interval);
     assert!(normal.nudge_interval < souple.nudge_interval);
 
+    assert!(strict.max_thinking_reserve < normal.max_thinking_reserve);
+    assert!(normal.max_thinking_reserve < souple.max_thinking_reserve);
+
+    assert!(strict.reserve_earn_rate < normal.reserve_earn_rate);
+    assert!(normal.reserve_earn_rate < souple.reserve_earn_rate);
+
+    assert!(strict.pre_alert_lead < normal.pre_alert_lead);
+    assert!(normal.pre_alert_lead < souple.pre_alert_lead);
+
+    assert!(strict.default_thinking_window < normal.default_thinking_window);
+    assert!(normal.default_thinking_window < souple.default_thinking_window);
+
     assert_eq!(strict.grace_period, strict.max_budget);
     assert_eq!(normal.grace_period, normal.max_budget);
     assert_eq!(souple.grace_period, souple.max_budget);
@@ -74,6 +86,12 @@ fn preset_ordering_and_normal_defaults() {
     assert_eq!(normal.max_budget, secs(20));
     assert_eq!(normal.recovery_floor, secs(3));
     assert_eq!(normal.nudge_interval, secs(12));
+    assert_eq!(normal.max_thinking_reserve, secs(25));
+    assert!((normal.reserve_earn_rate - 1.0).abs() < f64::EPSILON);
+    assert_eq!(normal.pre_alert_lead, secs(4));
+    assert_eq!(normal.default_thinking_window, secs(60));
+    assert_eq!(normal.max_nudges_before_auto_pause, 4);
+    assert!((normal.nudge_jitter_ratio - 0.20).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -194,12 +212,12 @@ fn session_emits_speech_burst_started_once_per_burst() {
 }
 
 #[test]
-fn silence_drain_triggers_gentle_then_infinite_insistent_nudges() {
-    let mut session = Session::new(Preset::Normal);
+fn silence_drain_triggers_checkin_then_backoff_insistent_then_auto_pause() {
+    let mut session = Session::new_with_seed(Preset::Normal, 42);
     session.start();
     let cfg = Preset::Normal.config();
 
-    // Exhaust grace period (10s).
+    // Exhaust grace period in one tick: no PreAlert, direct CheckIn nudge #1.
     let events = session.tick(cfg.grace_period, VadSignal::Silence);
     assert_eq!(
         events,
@@ -209,7 +227,7 @@ fn silence_drain_triggers_gentle_then_infinite_insistent_nudges() {
                 to: SessionState::Nudging,
             },
             SessionEvent::Nudge(NudgeEvent {
-                tone: NudgeTone::Gentle,
+                tone: NudgeTone::CheckIn,
                 count: 1,
             }),
         ]
@@ -218,29 +236,53 @@ fn silence_drain_triggers_gentle_then_infinite_insistent_nudges() {
     assert_eq!(session.remaining_budget(), Duration::ZERO);
     assert_eq!(session.nudge_count(), 1);
 
-    // Silence shorter than nudge_interval does not emit another nudge.
-    assert!(session.tick(secs(11), VadSignal::Silence).is_empty());
+    let first_interval = session.next_nudge_interval();
+    let base = cfg.nudge_interval.as_secs_f64();
+    assert!(
+        first_interval.as_secs_f64() >= base * 0.8 && first_interval.as_secs_f64() <= base * 1.2,
+        "jittered first interval out of bounds: {first_interval:?}"
+    );
 
-    // Crossing nudge_interval emits insistent nudge #2.
+    // Waiting slightly less than the scheduled interval emits nothing.
+    assert!(session
+        .tick(first_interval.saturating_sub(ms(100)), VadSignal::Silence)
+        .is_empty());
+
+    // Crossing the interval emits insistent nudge #2.
     assert_eq!(
-        session.tick(secs(1), VadSignal::Silence),
+        session.tick(ms(100), VadSignal::Silence),
         vec![SessionEvent::Nudge(NudgeEvent {
             tone: NudgeTone::Insistent,
             count: 2,
         })]
     );
 
-    // Subsequent intervals keep repeating indefinitely as Insistent.
-    for expected in 3..=6 {
+    // Wait through remaining insistent nudges up to max_nudges_before_auto_pause.
+    for expected in 3..=cfg.max_nudges_before_auto_pause {
+        let interval = session.next_nudge_interval();
         assert_eq!(
-            session.tick(cfg.nudge_interval, VadSignal::Silence),
+            session.tick(interval, VadSignal::Silence),
             vec![SessionEvent::Nudge(NudgeEvent {
                 tone: NudgeTone::Insistent,
                 count: expected,
             })]
         );
     }
-    assert_eq!(session.nudge_count(), 6);
+
+    // One more interval after the final nudge emits AutoPaused and transitions to Paused.
+    let final_interval = session.next_nudge_interval();
+    assert_eq!(
+        session.tick(final_interval, VadSignal::Silence),
+        vec![
+            SessionEvent::AutoPaused,
+            SessionEvent::StateChanged {
+                from: SessionState::Nudging,
+                to: SessionState::Paused,
+            },
+        ]
+    );
+    assert_eq!(session.state(), SessionState::Paused);
+    assert_eq!(session.nudge_count(), 0);
 }
 
 #[test]
@@ -249,7 +291,7 @@ fn recovery_floor_restored_when_speech_resumes_after_nudge() {
     session.start();
     let cfg = Preset::Normal.config();
 
-    // Trigger nudge.
+    // Trigger check-in nudge.
     session.tick(cfg.grace_period, VadSignal::Silence);
     assert_eq!(session.state(), SessionState::Nudging);
     assert_eq!(session.remaining_budget(), Duration::ZERO);
@@ -282,7 +324,7 @@ fn recovery_floor_restored_when_speech_resumes_after_nudge() {
                 to: SessionState::Nudging,
             },
             SessionEvent::Nudge(NudgeEvent {
-                tone: NudgeTone::Gentle,
+                tone: NudgeTone::CheckIn,
                 count: 1,
             }),
         ]
@@ -295,13 +337,17 @@ fn recovery_floor_restored_when_speech_resumes_after_nudge() {
     assert_eq!(session.remaining_budget(), cfg.recovery_floor);
 
     // Silence exceeding pause_tolerance (600ms) drains 2s of the recovery floor (3s).
+    // Since 1s <= pre_alert_lead (4s), PreAlert is emitted here.
     let e = session.tick(ms(2600), VadSignal::Silence);
     assert_eq!(
         e,
-        vec![SessionEvent::StateChanged {
-            from: SessionState::Speaking,
-            to: SessionState::Listening,
-        }]
+        vec![
+            SessionEvent::StateChanged {
+                from: SessionState::Speaking,
+                to: SessionState::Listening,
+            },
+            SessionEvent::PreAlert,
+        ]
     );
     assert_eq!(session.remaining_budget(), secs(1));
 
@@ -314,7 +360,7 @@ fn recovery_floor_restored_when_speech_resumes_after_nudge() {
                 to: SessionState::Nudging,
             },
             SessionEvent::Nudge(NudgeEvent {
-                tone: NudgeTone::Gentle,
+                tone: NudgeTone::CheckIn,
                 count: 1,
             }),
         ]
@@ -407,23 +453,185 @@ fn muted_vad_freezes_session_during_playback() {
 fn set_preset_updates_limits_and_clamps_budget() {
     let mut session = Session::new(Preset::Souple);
     session.start();
-    // Fill to Souple max (35s).
+    let souple = Preset::Souple.config();
+    // Fill to Souple max effective ceiling (base 25s + reserve 35s = 60s).
     session.tick(secs(100), VadSignal::Speech);
-    assert_eq!(session.remaining_budget(), Preset::Souple.config().max_budget);
+    assert_eq!(session.thinking_reserve(), souple.max_thinking_reserve);
+    assert_eq!(
+        session.remaining_budget(),
+        souple.max_budget + souple.max_thinking_reserve
+    );
 
-    // Switching to Strict clamps remaining budget to Strict max (18s).
+    // Switching to Strict clamps reserve to Strict max (15s) and remaining to Strict ceiling (30s).
+    let strict = Preset::Strict.config();
     session.set_preset(Preset::Strict);
     assert_eq!(session.preset(), Preset::Strict);
-    assert_eq!(session.remaining_budget(), Preset::Strict.config().max_budget);
+    assert_eq!(session.thinking_reserve(), strict.max_thinking_reserve);
+    assert_eq!(
+        session.remaining_budget(),
+        strict.max_budget + strict.max_thinking_reserve
+    );
 }
 
 #[test]
 fn nudge_policy_handles_zero_interval_safely() {
     let mut policy = NudgePolicy::new(Duration::ZERO);
     let first = policy.trigger();
-    assert_eq!(first.tone, NudgeTone::Gentle);
+    assert_eq!(first.tone, NudgeTone::CheckIn);
     assert_eq!(first.count, 1);
-    assert!(policy.tick(secs(10)).is_none());
+    assert_eq!(policy.tick(secs(10)), NudgeTickOutcome::None);
+}
+
+#[test]
+fn thinking_reserve_accumulates_spends_first_and_resets_on_nudge() {
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+    let cfg = Preset::Normal.config();
+
+    // Speak for 14s (10s past full_burst_duration of 4s) -> earns 10s of thinking reserve.
+    session.tick(secs(14), VadSignal::Speech);
+    assert_eq!(session.thinking_reserve(), secs(10));
+    assert_eq!(session.remaining_budget(), cfg.max_budget + secs(10));
+    assert!((session.fill_ratio() - 1.0).abs() < 1e-6);
+    assert!((session.reserve_ratio() - 10.0 / 25.0).abs() < 1e-6);
+
+    // Speak for a long time -> reserve caps at max_thinking_reserve (25s).
+    session.tick(secs(60), VadSignal::Speech);
+    assert_eq!(session.thinking_reserve(), cfg.max_thinking_reserve);
+    assert_eq!(
+        session.remaining_budget(),
+        cfg.max_budget + cfg.max_thinking_reserve
+    );
+
+    // Silence exceeding pause_tolerance spends reserve first.
+    session.tick(cfg.pause_tolerance + secs(10), VadSignal::Silence);
+    assert_eq!(session.thinking_reserve(), secs(15));
+    assert_eq!(session.remaining_budget(), cfg.max_budget + secs(15));
+
+    // Exhausting everything triggers a nudge and clears reserve.
+    session.tick(secs(100), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::Nudging);
+    assert_eq!(session.thinking_reserve(), Duration::ZERO);
+    assert_eq!(session.remaining_budget(), Duration::ZERO);
+}
+
+#[test]
+fn pre_alert_fires_once_and_resets_after_refill() {
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+    let cfg = Preset::Normal.config();
+
+    // Drain down to just above pre_alert_lead (4s).
+    session.tick(cfg.grace_period - cfg.pre_alert_lead - secs(1), VadSignal::Silence);
+    assert!(!session.is_pre_alert());
+
+    // Entering pre-alert window emits PreAlert once.
+    let e1 = session.tick(secs(1), VadSignal::Silence);
+    assert_eq!(e1, vec![SessionEvent::PreAlert]);
+    assert!(session.is_pre_alert());
+
+    // Continuing inside pre-alert window does not re-emit PreAlert.
+    assert!(session.tick(secs(1), VadSignal::Silence).is_empty());
+
+    // Sustained speech refilling above pre_alert_lead resets the flag.
+    session.tick(cfg.full_burst_duration, VadSignal::Speech);
+    assert!(!session.is_pre_alert());
+    assert!(session.remaining_budget() > cfg.pre_alert_lead);
+
+    // Draining back into pre-alert window emits PreAlert again.
+    session.tick(
+        session.remaining_budget() - cfg.pre_alert_lead + cfg.pause_tolerance,
+        VadSignal::Silence,
+    );
+    assert!(session.is_pre_alert());
+}
+
+#[test]
+fn nudge_policy_jitter_is_deterministic_and_bounded() {
+    let cfg = Preset::Normal.config();
+    let mut a = NudgePolicy::from_config(cfg, 12345);
+    let mut b = NudgePolicy::from_config(cfg, 12345);
+    let mut c = NudgePolicy::from_config(cfg, 99999);
+
+    a.trigger();
+    b.trigger();
+    c.trigger();
+
+    assert_eq!(a.next_interval(), b.next_interval());
+    assert_ne!(a.next_interval(), c.next_interval());
+
+    let min_first = cfg.nudge_interval.as_secs_f64() * (1.0 - cfg.nudge_jitter_ratio);
+    let max_first = cfg.nudge_interval.as_secs_f64() * (1.0 + cfg.nudge_jitter_ratio);
+    assert!(a.next_interval().as_secs_f64() >= min_first);
+    assert!(a.next_interval().as_secs_f64() <= max_first);
+}
+
+#[test]
+fn thinking_window_countdown_speech_exit_and_expiry_checkin() {
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+    let before = session.remaining_budget();
+
+    // Start explicit 30s thinking window.
+    let start_ev = session.start_thinking(Some(secs(30)));
+    assert_eq!(
+        start_ev,
+        vec![SessionEvent::StateChanged {
+            from: SessionState::Listening,
+            to: SessionState::Thinking,
+        }]
+    );
+    assert_eq!(session.thinking_remaining(), secs(30));
+    assert!((session.thinking_progress() - 1.0).abs() < 1e-6);
+
+    // Silence counts down thinking window without draining PauseBudget.
+    assert!(session.tick(secs(10), VadSignal::Silence).is_empty());
+    assert_eq!(session.thinking_remaining(), secs(20));
+    assert_eq!(session.remaining_budget(), before);
+
+    // Brief noise below warmup threshold does not exit Thinking.
+    assert!(session.tick(ms(400), VadSignal::Speech).is_empty());
+    assert_eq!(session.state(), SessionState::Thinking);
+
+    // Crossing warmup threshold exits Thinking smoothly into Speaking.
+    let exit_ev = session.tick(ms(900), VadSignal::Speech);
+    assert_eq!(
+        exit_ev,
+        vec![
+            SessionEvent::StateChanged {
+                from: SessionState::Thinking,
+                to: SessionState::Speaking,
+            },
+            SessionEvent::SpeechBurstStarted,
+        ]
+    );
+    assert_eq!(session.state(), SessionState::Speaking);
+    assert_eq!(session.thinking_remaining(), Duration::ZERO);
+
+    // Re-enter default thinking window and let it expire -> ThinkingWindowEnded nudge.
+    session.start_thinking(None);
+    assert_eq!(
+        session.thinking_remaining(),
+        Preset::Normal.config().default_thinking_window
+    );
+    let expiry_ev = session.tick(
+        Preset::Normal.config().default_thinking_window,
+        VadSignal::Silence,
+    );
+    assert_eq!(
+        expiry_ev,
+        vec![
+            SessionEvent::StateChanged {
+                from: SessionState::Thinking,
+                to: SessionState::Nudging,
+            },
+            SessionEvent::Nudge(NudgeEvent {
+                tone: NudgeTone::ThinkingWindowEnded,
+                count: 1,
+            }),
+        ]
+    );
+    assert_eq!(session.remaining_budget(), Duration::ZERO);
 }
 
 #[test]

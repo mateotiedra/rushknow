@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::cairo;
 use gtk4::gdk::{Cursor, Display};
@@ -14,7 +15,8 @@ use rushknow_core::config::{OverlayEdge, OverlayPosition};
 use rushknow_core::session::SessionState;
 
 use super::{
-    apply_momentum_class, apply_session_state_class, momentum_css_class, session_ui_state,
+    apply_momentum_class, apply_pre_alert_class, apply_session_state_class,
+    format_thinking_countdown, momentum_css_class, session_ui_state,
 };
 
 const EDGE_MARGIN: i32 = 12;
@@ -24,13 +26,14 @@ const FALLBACK_SCREEN_H: f64 = 1080.0;
 // Approximate rendered pill dimensions used for edge alignment and preview sizing
 // before a widget has been allocated in a given orientation.
 const VERTICAL_PILL_W: f64 = 72.0;
-const VERTICAL_PILL_H: f64 = 150.0;
-const HORIZONTAL_PILL_W: f64 = 170.0;
+const VERTICAL_PILL_H: f64 = 184.0;
+const HORIZONTAL_PILL_W: f64 = 206.0;
 const HORIZONTAL_PILL_H: f64 = 70.0;
 
 #[derive(Clone)]
 pub struct OverlayCallbacks {
     pub on_toggle: Rc<dyn Fn()>,
+    pub on_think: Rc<dyn Fn()>,
     pub on_maximize: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
     pub on_position_changed: Rc<dyn Fn(OverlayPosition)>,
@@ -212,6 +215,16 @@ impl OverlayWindow {
         }
         content_box.append(&toggle_btn);
 
+        let think_btn = Button::with_label("💭");
+        think_btn.add_css_class("rushknow-btn");
+        think_btn.add_css_class("rushknow-btn-think");
+        think_btn.set_tooltip_text(Some("Fenêtre de réflexion (silence borné)"));
+        {
+            let on_think = Rc::clone(&callbacks.on_think);
+            think_btn.connect_clicked(move |_| (on_think)());
+        }
+        content_box.append(&think_btn);
+
         let maximize_btn = Button::with_label("□");
         maximize_btn.add_css_class("rushknow-btn");
         maximize_btn.add_css_class("rushknow-btn-maximize");
@@ -334,14 +347,31 @@ impl OverlayWindow {
         }
     }
 
-    pub fn update(&self, state: SessionState, burst_momentum: f64, in_speech_burst: bool) {
+    pub fn update(
+        &self,
+        state: SessionState,
+        burst_momentum: f64,
+        in_speech_burst: bool,
+        is_pre_alert: bool,
+        thinking_remaining: Option<Duration>,
+    ) {
         let meta = session_ui_state(state);
         apply_session_state_class(&self.container, meta.css_class);
+        apply_pre_alert_class(&self.container, is_pre_alert);
         apply_momentum_class(
             &self.container,
             momentum_css_class(state, burst_momentum, in_speech_burst),
         );
-        self.state_label.set_text(meta.label);
+        if state == SessionState::Thinking {
+            if let Some(remaining) = thinking_remaining {
+                self.state_label
+                    .set_text(&format_thinking_countdown(remaining));
+            } else {
+                self.state_label.set_text(meta.label);
+            }
+        } else {
+            self.state_label.set_text(meta.label);
+        }
         self.toggle_btn.set_label(meta.compact_toggle_icon);
     }
 
