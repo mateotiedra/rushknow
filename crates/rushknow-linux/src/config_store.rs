@@ -75,7 +75,8 @@ pub fn load_config() -> AppConfig {
 
 pub fn load_from_path(path: &Path) -> Result<AppConfig, ConfigError> {
     let raw = fs::read_to_string(path)?;
-    let cfg: AppConfig = toml::from_str(&raw)?;
+    let mut cfg: AppConfig = toml::from_str(&raw)?;
+    cfg.focus = cfg.focus.normalized();
     Ok(cfg)
 }
 
@@ -88,7 +89,9 @@ pub fn save_to_path(path: &Path, cfg: &AppConfig) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let raw = toml::to_string_pretty(cfg)?;
+    let mut normalized = cfg.clone();
+    normalized.focus = normalized.focus.normalized();
+    let raw = toml::to_string_pretty(&normalized)?;
     let tmp_path = path.with_extension("toml.tmp");
     fs::write(&tmp_path, raw)?;
     fs::rename(&tmp_path, path)?;

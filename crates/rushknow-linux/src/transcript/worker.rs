@@ -399,10 +399,87 @@ fn run_worker_loop(
 }
 
 #[cfg(test)]
+pub(crate) fn spawn_mock_stt_server(responses: Vec<&'static str>) -> (String, JoinHandle<()>) {
+    let (url, handle, _) = spawn_mock_stt_server_counted(responses);
+    (url, handle)
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_mock_stt_server_counted(
+    responses: Vec<&'static str>,
+) -> (String, JoinHandle<()>, Arc<AtomicUsize>) {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    fn drain_http_request(stream: &mut TcpStream) {
+        let mut received = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => {
+                    received.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = received
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| p + 4)
+                    {
+                        break pos;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+
+        let headers = String::from_utf8_lossy(&received[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        let body_received = received.len().saturating_sub(header_end);
+        let mut remaining = content_length.saturating_sub(body_received);
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len());
+            match stream.read(&mut chunk[..to_read]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => remaining -= n,
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let requests_seen = Arc::new(AtomicUsize::new(0));
+    let requests_seen_srv = Arc::clone(&requests_seen);
+    let handle = thread::spawn(move || {
+        for text in responses {
+            let (mut stream, _) = listener.accept().expect("accept");
+            drain_http_request(&mut stream);
+            requests_seen_srv.fetch_add(1, Ordering::AcqRel);
+            let body = format!(r#"{{"text":"{text}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}/v1"), handle, requests_seen)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
     use rushknow_core::transcript::format_session_header;
@@ -416,26 +493,6 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for TranscriptEvent");
-    }
-
-    fn spawn_mock_stt_server(responses: Vec<&'static str>) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let handle = thread::spawn(move || {
-            for text in responses {
-                let (mut stream, _) = listener.accept().expect("accept");
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let body = format!(r#"{{"text":"{text}"}}"#);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(resp.as_bytes()).expect("write");
-            }
-        });
-        (format!("http://{addr}/v1"), handle)
     }
 
     #[test]

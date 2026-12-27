@@ -471,34 +471,17 @@ mod tests {
 
     #[test]
     fn rest_break_flushes_pending_suppresses_audio_inserts_marker_and_resumes_single_file() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
         use std::thread;
         use std::time::Instant;
 
         use rushknow_core::config::BreakKind;
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock stt");
-        let addr = listener.local_addr().expect("addr");
-        let requests_seen = Arc::new(AtomicUsize::new(0));
-        let requests_seen_srv = Arc::clone(&requests_seen);
-        let server = thread::spawn(move || {
-            for text in ["Bloc un.", "Bloc deux."] {
-                let (mut stream, _) = listener.accept().expect("accept");
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                requests_seen_srv.fetch_add(1, Ordering::AcqRel);
-                let body = format!(r#"{{"text":"{text}"}}"#);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(resp.as_bytes()).expect("write");
-            }
-        });
+        let (api_base_url, server, requests_seen) =
+            crate::transcript::worker::spawn_mock_stt_server_counted(vec![
+                "Bloc un.",
+                "Bloc deux.",
+            ]);
 
         let dir = std::env::temp_dir().join(format!(
             "rushknow-controller-break-test-{}",
@@ -507,7 +490,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let cfg = TranscriptionConfig {
             enabled: true,
-            api_base_url: format!("http://{addr}/v1"),
+            api_base_url,
             model: "test-model".to_string(),
             output_dir: Some(dir.display().to_string()),
             ..Default::default()

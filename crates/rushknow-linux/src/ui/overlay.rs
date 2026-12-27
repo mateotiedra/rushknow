@@ -425,7 +425,11 @@ impl OverlayWindow {
             self.block_label.set_visible(false);
         }
 
-        if let Some((icon, tooltip)) = overlay_break_action(snapshot.state, snapshot.break_suggestion)
+        if let Some((icon, tooltip)) = overlay_break_action(
+            snapshot.focus_enabled,
+            snapshot.state,
+            snapshot.break_suggestion,
+        )
         {
             self.break_btn.set_label(icon);
             self.break_btn.set_tooltip_text(Some(tooltip));

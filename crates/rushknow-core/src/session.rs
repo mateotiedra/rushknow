@@ -352,10 +352,12 @@ impl Session {
 
     /// Manually starts a Rest Break from any active or paused state.
     pub fn start_break(&mut self) -> Vec<SessionEvent> {
-        if matches!(
-            self.state,
-            SessionState::Idle | SessionState::OnBreak | SessionState::AwaitingResume
-        ) {
+        if !self.focus_config.enabled
+            || matches!(
+                self.state,
+                SessionState::Idle | SessionState::OnBreak | SessionState::AwaitingResume
+            )
+        {
             return Vec::new();
         }
         self.nudge_policy.reset();
@@ -444,12 +446,14 @@ impl Session {
         self.transition_to(SessionState::Idle).into_iter().collect()
     }
 
-    /// Changes the active preset, updating budget limits and nudge policy parameters.
+    /// Changes the active preset, updating budget limits, nudge policy parameters,
+    /// and resetting the Focus Drift baseline for the new preset.
     pub fn set_preset(&mut self, preset: Preset) {
         self.preset = preset;
         let config = preset.config();
         self.budget.set_config(config);
         self.nudge_policy.set_config(config);
+        self.drift.reset(self.focus_config.min_block_duration());
     }
 
     /// Advances the session state machine by `dt` using the latest [`VadSignal`].
@@ -498,6 +502,10 @@ impl Session {
                         self.break_kind = None;
                         self.pause_elapsed = Duration::ZERO;
                         self.focus_block_elapsed = Duration::ZERO;
+                        self.break_suggestion = BreakSuggestionState::None;
+                        self.break_suggestion_reason = None;
+                        self.snooze_remaining = Duration::ZERO;
+                        self.drift.reset(self.focus_config.min_block_duration());
                         self.budget.reset_to_grace_period();
                         if let Some(ev) = self.transition_to(SessionState::Paused) {
                             events.push(ev);

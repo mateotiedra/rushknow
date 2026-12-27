@@ -21,7 +21,7 @@ use rushknow_core::session::SessionState;
 use super::{
     apply_momentum_class, apply_pre_alert_class, apply_session_state_class,
     drift_sensitivity_description, drift_sensitivity_label, focus_mode_description,
-    focus_mode_label, momentum_css_class, normalize_focus_config, session_ui_state,
+    focus_mode_label, momentum_css_class, session_ui_state,
     FocusSettingsVisibility, SessionUiSnapshot, TranscriptIndicatorState,
 };
 use crate::transcript::client::check_server_connection;
@@ -521,7 +521,7 @@ fn build_focus_section(current_focus: &FocusConfig, callbacks: &SettingsCallback
     fixed_box.set_visible(initial_vis.fixed_controls_visible);
 
     let updating = Rc::new(Cell::new(false));
-    let state_cfg = Rc::new(RefCell::new(normalize_focus_config(current_focus.clone())));
+    let state_cfg = Rc::new(RefCell::new(current_focus.clone().normalized()));
 
     let emit_change: Rc<dyn Fn(bool)> = {
         let state_cfg = Rc::clone(&state_cfg);
@@ -544,7 +544,7 @@ fn build_focus_section(current_focus: &FocusConfig, callbacks: &SettingsCallback
                 return;
             }
             updating.set(true);
-            let normalized = normalize_focus_config(state_cfg.borrow().clone());
+            let normalized = state_cfg.borrow().clone().normalized();
             *state_cfg.borrow_mut() = normalized.clone();
 
             if sync_spins {

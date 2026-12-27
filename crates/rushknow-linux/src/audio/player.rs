@@ -195,65 +195,38 @@ impl NudgePlayer {
         self.mute_flag.store(false, Ordering::Release);
     }
 
+    fn draw_clip(bag: &Mutex<ShuffleBag>, clips: &'static [&'static [u8]]) -> &'static [u8] {
+        let idx = bag.lock().map(|mut bag| bag.next()).unwrap_or(0);
+        clips[idx % clips.len()]
+    }
+
+    fn chime_then_clip(
+        bag: &Mutex<ShuffleBag>,
+        clips: &'static [&'static [u8]],
+    ) -> [&'static [u8]; 2] {
+        [CHIME_CLIPS[0], Self::draw_clip(bag, clips)]
+    }
+
     /// Selects the next embedded clip for `tone` using a non-repeating shuffle bag.
     pub fn select_clip(&self, tone: NudgeTone) -> &'static [u8] {
         match tone {
             NudgeTone::PreAlert => CHIME_CLIPS[0],
-            NudgeTone::CheckIn => {
-                let idx = self
-                    .checkin_bag
-                    .lock()
-                    .map(|mut bag| bag.next())
-                    .unwrap_or(0);
-                CHECKIN_CLIPS[idx % CHECKIN_CLIPS.len()]
-            }
+            NudgeTone::CheckIn => Self::draw_clip(&self.checkin_bag, CHECKIN_CLIPS),
             NudgeTone::ThinkingWindowEnded => {
-                let idx = self
-                    .thinking_end_bag
-                    .lock()
-                    .map(|mut bag| bag.next())
-                    .unwrap_or(0);
-                THINKING_END_CLIPS[idx % THINKING_END_CLIPS.len()]
+                Self::draw_clip(&self.thinking_end_bag, THINKING_END_CLIPS)
             }
-            NudgeTone::Insistent => {
-                let idx = self
-                    .insistent_bag
-                    .lock()
-                    .map(|mut bag| bag.next())
-                    .unwrap_or(0);
-                INSISTENT_CLIPS[idx % INSISTENT_CLIPS.len()]
-            }
+            NudgeTone::Insistent => Self::draw_clip(&self.insistent_bag, INSISTENT_CLIPS),
         }
-    }
-
-    /// Selects the next embedded Break Suggestion clip using a non-repeating shuffle bag.
-    pub fn select_break_suggestion_clip(&self) -> &'static [u8] {
-        let idx = self
-            .break_suggest_bag
-            .lock()
-            .map(|mut bag| bag.next())
-            .unwrap_or(0);
-        BREAK_SUGGEST_CLIPS[idx % BREAK_SUGGEST_CLIPS.len()]
-    }
-
-    /// Selects the next embedded Rest Break completion clip using a non-repeating shuffle bag.
-    pub fn select_break_end_clip(&self) -> &'static [u8] {
-        let idx = self
-            .break_end_bag
-            .lock()
-            .map(|mut bag| bag.next())
-            .unwrap_or(0);
-        BREAK_END_CLIPS[idx % BREAK_END_CLIPS.len()]
     }
 
     /// Builds the chime + voice clip sequence for a vocal Break Suggestion.
     pub fn break_suggestion_sequence(&self) -> [&'static [u8]; 2] {
-        [CHIME_CLIPS[0], self.select_break_suggestion_clip()]
+        Self::chime_then_clip(&self.break_suggest_bag, BREAK_SUGGEST_CLIPS)
     }
 
     /// Builds the chime + voice clip sequence for Rest Break completion.
     pub fn break_end_sequence(&self) -> [&'static [u8]; 2] {
-        [CHIME_CLIPS[0], self.select_break_end_clip()]
+        Self::chime_then_clip(&self.break_end_bag, BREAK_END_CLIPS)
     }
 
     /// Plays a French spoken nudge asynchronously, cancelling any previous playback.

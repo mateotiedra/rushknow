@@ -1794,3 +1794,110 @@ fn thinking_window_counts_as_work_without_penalizing_focus_drift() {
     assert!(!during.auto_pause_evidence);
     assert!(session.focus_block_elapsed() >= secs(6 * 14 + 120));
 }
+
+#[test]
+fn set_preset_resets_focus_drift_baseline_for_new_preset() {
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+
+    for _ in 0..4 {
+        for _ in 0..10 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..4 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+    assert!(session.focus_drift().baseline.sample_burst_count >= 3);
+
+    session.set_preset(Preset::Strict);
+    let snap = session.focus_drift();
+    assert_eq!(snap.baseline.sample_burst_count, 0);
+    assert_eq!(snap.baseline.avg_burst_duration, None);
+    assert_eq!(snap.baseline.speech_ratio, None);
+    assert_eq!(snap.recent_nudges, 0);
+    assert_eq!(snap.recent_pre_alerts, 0);
+    assert!(!snap.auto_pause_evidence);
+}
+
+#[test]
+fn start_break_is_noop_when_focus_config_disabled() {
+    use rushknow_core::FocusConfig;
+
+    let cfg = FocusConfig {
+        enabled: false,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 1, cfg);
+    session.start();
+    assert_eq!(session.state(), SessionState::Listening);
+
+    let events = session.start_break();
+    assert!(events.is_empty());
+    assert_eq!(session.state(), SessionState::Listening);
+    assert_eq!(session.break_kind(), None);
+    assert_eq!(session.completed_blocks_in_cycle(), 0);
+}
+
+#[test]
+fn auto_pause_evidence_expires_after_rolling_window() {
+    use rushknow_core::FocusDriftTracker;
+
+    let mut tracker = FocusDriftTracker::new(secs(20 * 60));
+    tracker.record_auto_pause(secs(10 * 60));
+    assert!(tracker.snapshot(secs(10 * 60), 1.0, rushknow_core::DriftSensitivity::Normal).auto_pause_evidence);
+    assert!(tracker.should_suggest_break(secs(12 * 60), 1.0, rushknow_core::DriftSensitivity::Normal));
+
+    // Exactly at the rolling window edge (5 min later), still active.
+    assert!(tracker.snapshot(secs(15 * 60), 1.0, rushknow_core::DriftSensitivity::Normal).auto_pause_evidence);
+
+    // After sustained recovery beyond the 5-minute rolling window, evidence expires.
+    tracker.record_speech(secs(15 * 60 + 1), secs(1), true, secs(1));
+    let recovered = tracker.snapshot(secs(15 * 60 + 1), 1.0, rushknow_core::DriftSensitivity::Normal);
+    assert!(!recovered.auto_pause_evidence);
+    assert!(!recovered.triggered);
+}
+
+#[test]
+fn post_break_idle_timeout_resets_focus_drift_and_stale_break_state() {
+    use rushknow_core::{BreakSuggestionState, FocusConfig};
+
+    let cfg = FocusConfig {
+        min_block_mins: 20,
+        post_break_idle_mins: 5,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 5, cfg);
+    session.start();
+
+    // Learn baseline during warmup.
+    for _ in 0..4 {
+        for _ in 0..10 {
+            session.tick(secs(1), VadSignal::Speech);
+        }
+        for _ in 0..4 {
+            session.tick(secs(1), VadSignal::Silence);
+        }
+    }
+    assert!(session.focus_drift().baseline.sample_burst_count >= 3);
+
+    // Start a break and let it complete into AwaitingResume.
+    session.start_break();
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::AwaitingResume);
+
+    // Stay silent until post_break_idle_timeout expires into Paused.
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::Paused);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+    assert_eq!(session.break_suggestion_reason(), None);
+    assert_eq!(session.snooze_remaining(), Duration::ZERO);
+
+    let snap = session.focus_drift();
+    assert!(snap.in_warmup);
+    assert_eq!(snap.baseline.sample_burst_count, 0);
+    assert_eq!(snap.baseline.avg_burst_duration, None);
+    assert_eq!(snap.baseline.speech_ratio, None);
+    assert!(!snap.auto_pause_evidence);
+}

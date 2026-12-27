@@ -310,6 +310,21 @@ impl Default for FocusConfig {
 }
 
 impl FocusConfig {
+    /// Enforces ordered duration bounds and safe ratio limits.
+    pub fn normalized(mut self) -> Self {
+        if self.target_block_mins < self.min_block_mins {
+            self.target_block_mins = self.min_block_mins;
+        }
+        if self.max_block_mins < self.target_block_mins {
+            self.max_block_mins = self.target_block_mins;
+        }
+        if self.short_break_max_mins < self.short_break_min_mins {
+            self.short_break_max_mins = self.short_break_min_mins;
+        }
+        self.short_break_ratio = self.short_break_ratio.clamp(0.05, 1.0);
+        self
+    }
+
     pub fn min_block_duration(&self) -> Duration {
         Duration::from_secs(u64::from(self.min_block_mins) * 60)
     }

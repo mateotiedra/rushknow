@@ -186,9 +186,13 @@ pub fn format_focus_block_progress(block_number: u32, elapsed: Duration, target:
 
 /// Contextual label/tooltip for the overlay break control.
 pub fn overlay_break_action(
+    focus_enabled: bool,
     state: SessionState,
     suggestion: BreakSuggestionState,
 ) -> Option<(&'static str, &'static str)> {
+    if !focus_enabled {
+        return None;
+    }
     match state {
         SessionState::Idle => None,
         SessionState::OnBreak => Some(("▶", "Reprendre tôt (terminer la pause)")),
@@ -293,21 +297,6 @@ pub fn drift_sensitivity_description(sensitivity: DriftSensitivity) -> &'static 
             "Sensible : suggère une pause plus tôt dès que le rythme fléchit."
         }
     }
-}
-
-/// Enforces ordered duration bounds and safe ratio limits on a [`FocusConfig`].
-pub fn normalize_focus_config(mut cfg: FocusConfig) -> FocusConfig {
-    if cfg.target_block_mins < cfg.min_block_mins {
-        cfg.target_block_mins = cfg.min_block_mins;
-    }
-    if cfg.max_block_mins < cfg.target_block_mins {
-        cfg.max_block_mins = cfg.target_block_mins;
-    }
-    if cfg.short_break_max_mins < cfg.short_break_min_mins {
-        cfg.short_break_max_mins = cfg.short_break_min_mins;
-    }
-    cfg.short_break_ratio = cfg.short_break_ratio.clamp(0.05, 1.0);
-    cfg
 }
 
 /// Applies the `is-pre-alert` CSS class idempotently.
@@ -502,7 +491,19 @@ mod tests {
         assert_eq!(idle.break_remaining, None);
         assert_eq!(idle.break_suggestion, BreakSuggestionState::None);
         assert_eq!(
-            overlay_break_action(SessionState::Idle, BreakSuggestionState::None),
+            overlay_break_action(true, SessionState::Idle, BreakSuggestionState::None),
+            None
+        );
+        assert_eq!(
+            overlay_break_action(false, SessionState::Listening, BreakSuggestionState::None),
+            None
+        );
+        assert_eq!(
+            overlay_break_action(false, SessionState::Speaking, BreakSuggestionState::Active),
+            None
+        );
+        assert_eq!(
+            overlay_break_action(false, SessionState::OnBreak, BreakSuggestionState::None),
             None
         );
         assert!(!overlay_snooze_visible(BreakSuggestionState::None));
@@ -521,7 +522,7 @@ mod tests {
             "B1 12/30m"
         );
         assert_eq!(
-            overlay_break_action(SessionState::Speaking, BreakSuggestionState::None),
+            overlay_break_action(true, SessionState::Speaking, BreakSuggestionState::None),
             Some(("☕", "Prendre une pause"))
         );
 
@@ -535,7 +536,7 @@ mod tests {
         );
         assert!(overlay_snooze_visible(pending.break_suggestion));
         assert_eq!(
-            overlay_break_action(pending.state, pending.break_suggestion),
+            overlay_break_action(true, pending.state, pending.break_suggestion),
             Some(("☕", "Pause prête (en attente de fin de parole)"))
         );
 
@@ -549,7 +550,7 @@ mod tests {
         );
         assert!(overlay_snooze_visible(suggested.break_suggestion));
         assert_eq!(
-            overlay_break_action(suggested.state, suggested.break_suggestion),
+            overlay_break_action(true, suggested.state, suggested.break_suggestion),
             Some(("☕", "Accepter la pause proposée"))
         );
 
@@ -566,7 +567,7 @@ mod tests {
         assert_eq!(on_break.break_kind, Some(BreakKind::Short));
         assert_eq!(on_break.break_remaining, Some(Duration::from_secs(10 * 60)));
         assert_eq!(
-            overlay_break_action(SessionState::OnBreak, BreakSuggestionState::None),
+            overlay_break_action(true, SessionState::OnBreak, BreakSuggestionState::None),
             Some(("▶", "Reprendre tôt (terminer la pause)"))
         );
 
@@ -575,7 +576,7 @@ mod tests {
         assert_eq!(awaiting.state, SessionState::AwaitingResume);
         assert_eq!(awaiting.break_remaining, None);
         assert_eq!(
-            overlay_break_action(SessionState::AwaitingResume, BreakSuggestionState::None),
+            overlay_break_action(true, SessionState::AwaitingResume, BreakSuggestionState::None),
             Some(("▶", "Reprendre le prochain bloc"))
         );
     }
@@ -668,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_focus_config_enforces_ordered_bounds() {
+    fn focus_config_normalized_enforces_ordered_bounds() {
         use rushknow_core::config::FocusConfig;
 
         let inverted = FocusConfig {
@@ -680,7 +681,7 @@ mod tests {
             short_break_max_mins: 5,
             ..FocusConfig::default()
         };
-        let normalized = normalize_focus_config(inverted);
+        let normalized = inverted.normalized();
         assert_eq!(normalized.min_block_mins, 40);
         assert_eq!(normalized.target_block_mins, 40);
         assert_eq!(normalized.max_block_mins, 40);
@@ -692,6 +693,6 @@ mod tests {
             short_break_ratio: 0.0,
             ..FocusConfig::default()
         };
-        assert!((normalize_focus_config(low_ratio).short_break_ratio - 0.05).abs() < f64::EPSILON);
+        assert!((low_ratio.normalized().short_break_ratio - 0.05).abs() < f64::EPSILON);
     }
 }

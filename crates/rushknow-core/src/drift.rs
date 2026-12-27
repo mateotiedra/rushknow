@@ -48,6 +48,19 @@ struct RatioBucket {
     silence_time: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BurstSample {
+    end_elapsed: Duration,
+    duration: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SensitivityThresholds {
+    score: f64,
+    nudges: u32,
+    pre_alerts: u32,
+}
+
 /// Pure deterministic local behavioral VAD Focus Drift tracker for a single Focus Block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FocusDriftTracker {
@@ -58,11 +71,11 @@ pub struct FocusDriftTracker {
     baseline_burst_total: Duration,
     baseline_speech_time: Duration,
     baseline_silence_time: Duration,
-    rolling_bursts: VecDeque<(Duration, Duration)>,
+    rolling_bursts: VecDeque<BurstSample>,
     rolling_buckets: VecDeque<RatioBucket>,
     nudge_times: VecDeque<Duration>,
     pre_alert_times: VecDeque<Duration>,
-    auto_pause_evidence: bool,
+    auto_pause_evidence_at: Option<Duration>,
 }
 
 impl FocusDriftTracker {
@@ -79,7 +92,7 @@ impl FocusDriftTracker {
             rolling_buckets: VecDeque::new(),
             nudge_times: VecDeque::new(),
             pre_alert_times: VecDeque::new(),
-            auto_pause_evidence: false,
+            auto_pause_evidence_at: None,
         }
     }
 
@@ -166,7 +179,7 @@ impl FocusDriftTracker {
     }
 
     pub fn record_auto_pause(&mut self, elapsed: Duration) {
-        self.auto_pause_evidence = true;
+        self.auto_pause_evidence_at = Some(elapsed);
         self.cancel_active_burst();
         self.prune_old(elapsed);
     }
@@ -206,7 +219,7 @@ impl FocusDriftTracker {
             rolling_speech_ratio,
             recent_nudges,
             recent_pre_alerts,
-            auto_pause_evidence: self.auto_pause_evidence,
+            auto_pause_evidence: self.has_recent_auto_pause(elapsed),
             drift_score,
             triggered,
         }
@@ -260,15 +273,14 @@ impl FocusDriftTracker {
 
         let recent_nudges = self.count_in_window(&self.nudge_times, elapsed);
         let recent_pre_alerts = self.count_in_window(&self.pre_alert_times, elapsed);
-        let (score_threshold, nudge_threshold, pre_alert_threshold) =
-            sensitivity_thresholds(sensitivity);
+        let thresholds = sensitivity_thresholds(sensitivity);
 
-        let guardrail_triggered = self.auto_pause_evidence
-            || recent_nudges >= nudge_threshold
-            || recent_pre_alerts >= pre_alert_threshold;
+        let guardrail_triggered = self.has_recent_auto_pause(elapsed)
+            || recent_nudges >= thresholds.nudges
+            || recent_pre_alerts >= thresholds.pre_alerts;
 
-        let triggered = !self.in_warmup(elapsed)
-            && (guardrail_triggered || score >= score_threshold);
+        let triggered =
+            !self.in_warmup(elapsed) && (guardrail_triggered || score >= thresholds.score);
 
         (score, triggered)
     }
@@ -284,7 +296,10 @@ impl FocusDriftTracker {
             self.baseline_burst_count = self.baseline_burst_count.saturating_add(1);
             self.baseline_burst_total = self.baseline_burst_total.saturating_add(duration);
         } else {
-            self.rolling_bursts.push_back((elapsed, duration));
+            self.rolling_bursts.push_back(BurstSample {
+                end_elapsed: elapsed,
+                duration,
+            });
         }
     }
 
@@ -308,10 +323,10 @@ impl FocusDriftTracker {
         let cutoff = elapsed.saturating_sub(self.rolling_window);
         let mut count = 0u32;
         let mut total = Duration::ZERO;
-        for &(ts, dur) in &self.rolling_bursts {
-            if ts >= cutoff {
+        for sample in &self.rolling_bursts {
+            if sample.end_elapsed >= cutoff {
                 count = count.saturating_add(1);
-                total = total.saturating_add(dur);
+                total = total.saturating_add(sample.duration);
             }
         }
         if count > 0 {
@@ -327,7 +342,7 @@ impl FocusDriftTracker {
         let cutoff = elapsed.saturating_sub(self.rolling_window);
         self.rolling_bursts
             .iter()
-            .filter(|&&(ts, _)| ts >= cutoff)
+            .filter(|sample| sample.end_elapsed >= cutoff)
             .count() as u32
     }
 
@@ -354,12 +369,17 @@ impl FocusDriftTracker {
         queue.iter().filter(|&&ts| ts >= cutoff).count() as u32
     }
 
+    fn has_recent_auto_pause(&self, elapsed: Duration) -> bool {
+        let cutoff = elapsed.saturating_sub(self.rolling_window);
+        self.auto_pause_evidence_at.is_some_and(|ts| ts >= cutoff)
+    }
+
     fn prune_old(&mut self, elapsed: Duration) {
         let cutoff = elapsed.saturating_sub(self.rolling_window);
         while self
             .rolling_bursts
             .front()
-            .is_some_and(|&(ts, _)| ts < cutoff)
+            .is_some_and(|sample| sample.end_elapsed < cutoff)
         {
             self.rolling_bursts.pop_front();
         }
@@ -375,6 +395,9 @@ impl FocusDriftTracker {
         }
         while self.pre_alert_times.front().is_some_and(|&ts| ts < cutoff) {
             self.pre_alert_times.pop_front();
+        }
+        if self.auto_pause_evidence_at.is_some_and(|ts| ts < cutoff) {
+            self.auto_pause_evidence_at = None;
         }
     }
 }
@@ -404,10 +427,22 @@ fn compute_speech_ratio(speech: Duration, silence: Duration) -> Option<f64> {
     }
 }
 
-fn sensitivity_thresholds(sensitivity: DriftSensitivity) -> (f64, u32, u32) {
+fn sensitivity_thresholds(sensitivity: DriftSensitivity) -> SensitivityThresholds {
     match sensitivity {
-        DriftSensitivity::Sensitive => (0.30, 2, 3),
-        DriftSensitivity::Normal => (0.45, 3, 4),
-        DriftSensitivity::Gentle => (0.62, 4, 5),
+        DriftSensitivity::Sensitive => SensitivityThresholds {
+            score: 0.30,
+            nudges: 2,
+            pre_alerts: 3,
+        },
+        DriftSensitivity::Normal => SensitivityThresholds {
+            score: 0.45,
+            nudges: 3,
+            pre_alerts: 4,
+        },
+        DriftSensitivity::Gentle => SensitivityThresholds {
+            score: 0.62,
+            nudges: 4,
+            pre_alerts: 5,
+        },
     }
 }
