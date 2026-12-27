@@ -8,7 +8,9 @@ use gtk4::gdk::Display;
 use gtk4::prelude::WidgetExt;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, STYLE_PROVIDER_PRIORITY_USER};
 use rushknow_core::config::BreakKind;
-use rushknow_core::session::SessionState;
+use rushknow_core::session::{BreakSuggestionReason, BreakSuggestionState, SessionState};
+
+const BREAK_SUGGESTION_CLASSES: [&str; 2] = ["is-break-pending", "is-break-suggested"];
 
 const SESSION_STATE_CLASSES: [&str; 8] = [
     "state-idle",
@@ -71,6 +73,9 @@ pub struct SessionUiSnapshot {
     pub break_kind: Option<BreakKind>,
     pub break_remaining: Option<Duration>,
     pub break_progress: f64,
+    pub break_suggestion: BreakSuggestionState,
+    pub break_suggestion_reason: Option<BreakSuggestionReason>,
+    pub snooze_remaining: Duration,
 }
 
 impl SessionUiSnapshot {
@@ -95,6 +100,9 @@ impl SessionUiSnapshot {
                 .flatten(),
             break_remaining: (state == SessionState::OnBreak).then(|| session.break_remaining()),
             break_progress: session.break_progress(),
+            break_suggestion: session.break_suggestion_state(),
+            break_suggestion_reason: session.break_suggestion_reason(),
+            snooze_remaining: session.snooze_remaining(),
         }
     }
 }
@@ -177,7 +185,10 @@ pub fn format_focus_block_progress(block_number: u32, elapsed: Duration, target:
 }
 
 /// Contextual label/tooltip for the overlay break control.
-pub fn overlay_break_action(state: SessionState) -> Option<(&'static str, &'static str)> {
+pub fn overlay_break_action(
+    state: SessionState,
+    suggestion: BreakSuggestionState,
+) -> Option<(&'static str, &'static str)> {
     match state {
         SessionState::Idle => None,
         SessionState::OnBreak => Some(("▶", "Reprendre tôt (terminer la pause)")),
@@ -186,7 +197,43 @@ pub fn overlay_break_action(state: SessionState) -> Option<(&'static str, &'stat
         | SessionState::Speaking
         | SessionState::Thinking
         | SessionState::Nudging
-        | SessionState::Paused => Some(("☕", "Prendre une pause")),
+        | SessionState::Paused => match suggestion {
+            BreakSuggestionState::Active => Some(("☕", "Accepter la pause proposée")),
+            BreakSuggestionState::Pending => Some(("☕", "Pause prête (en attente de fin de parole)")),
+            BreakSuggestionState::None => Some(("☕", "Prendre une pause")),
+        },
+    }
+}
+
+/// Returns whether the contextual Snooze button should be shown on the Overlay.
+pub fn overlay_snooze_visible(suggestion: BreakSuggestionState) -> bool {
+    matches!(
+        suggestion,
+        BreakSuggestionState::Pending | BreakSuggestionState::Active
+    )
+}
+
+/// Maps Break Suggestion state to a CSS class for the Overlay.
+pub fn break_suggestion_css_class(suggestion: BreakSuggestionState) -> Option<&'static str> {
+    match suggestion {
+        BreakSuggestionState::None => None,
+        BreakSuggestionState::Pending => Some("is-break-pending"),
+        BreakSuggestionState::Active => Some("is-break-suggested"),
+    }
+}
+
+/// Applies the Break Suggestion CSS class idempotently.
+pub fn apply_break_suggestion_class(widget: &impl WidgetExt, suggestion: BreakSuggestionState) {
+    let target = break_suggestion_css_class(suggestion);
+    for class in BREAK_SUGGESTION_CLASSES {
+        if target != Some(class) && widget.has_css_class(class) {
+            widget.remove_css_class(class);
+        }
+    }
+    if let Some(class) = target {
+        if !widget.has_css_class(class) {
+            widget.add_css_class(class);
+        }
     }
 }
 
@@ -380,7 +427,12 @@ mod tests {
         let idle = SessionUiSnapshot::from_session(&session);
         assert_eq!(idle.focus_block_number, 0);
         assert_eq!(idle.break_remaining, None);
-        assert_eq!(overlay_break_action(SessionState::Idle), None);
+        assert_eq!(idle.break_suggestion, BreakSuggestionState::None);
+        assert_eq!(
+            overlay_break_action(SessionState::Idle, BreakSuggestionState::None),
+            None
+        );
+        assert!(!overlay_snooze_visible(BreakSuggestionState::None));
 
         session.start();
         session.tick(Duration::from_secs(12 * 60), rushknow_core::VadSignal::Speech);
@@ -396,26 +448,61 @@ mod tests {
             "B1 12/30m"
         );
         assert_eq!(
-            overlay_break_action(SessionState::Speaking),
+            overlay_break_action(SessionState::Speaking, BreakSuggestionState::None),
             Some(("☕", "Prendre une pause"))
         );
+
+        // Reaching hard ceiling mid-speech exposes Pending discreet visual cue.
+        session.tick(Duration::from_secs(38 * 60), rushknow_core::VadSignal::Speech);
+        let pending = SessionUiSnapshot::from_session(&session);
+        assert_eq!(pending.break_suggestion, BreakSuggestionState::Pending);
+        assert_eq!(
+            break_suggestion_css_class(pending.break_suggestion),
+            Some("is-break-pending")
+        );
+        assert!(overlay_snooze_visible(pending.break_suggestion));
+        assert_eq!(
+            overlay_break_action(pending.state, pending.break_suggestion),
+            Some(("☕", "Pause prête (en attente de fin de parole)"))
+        );
+
+        // Returning to listening silence promotes suggestion to Active.
+        session.tick(Duration::from_secs(2), rushknow_core::VadSignal::Silence);
+        let suggested = SessionUiSnapshot::from_session(&session);
+        assert_eq!(suggested.break_suggestion, BreakSuggestionState::Active);
+        assert_eq!(
+            break_suggestion_css_class(suggested.break_suggestion),
+            Some("is-break-suggested")
+        );
+        assert!(overlay_snooze_visible(suggested.break_suggestion));
+        assert_eq!(
+            overlay_break_action(suggested.state, suggested.break_suggestion),
+            Some(("☕", "Accepter la pause proposée"))
+        );
+
+        // Snooze clears suggestion and surfaces cooldown.
+        session.snooze();
+        let snoozed = SessionUiSnapshot::from_session(&session);
+        assert_eq!(snoozed.break_suggestion, BreakSuggestionState::None);
+        assert_eq!(snoozed.snooze_remaining, Duration::from_secs(5 * 60));
+        assert!(!overlay_snooze_visible(snoozed.break_suggestion));
 
         session.start_break();
         let on_break = SessionUiSnapshot::from_session(&session);
         assert_eq!(on_break.state, SessionState::OnBreak);
         assert_eq!(on_break.break_kind, Some(BreakKind::Short));
-        assert_eq!(on_break.break_remaining, Some(Duration::from_secs(5 * 60)));
+        assert_eq!(on_break.break_remaining, Some(Duration::from_secs(10 * 60)));
         assert_eq!(
-            overlay_break_action(SessionState::OnBreak),
+            overlay_break_action(SessionState::OnBreak, BreakSuggestionState::None),
             Some(("▶", "Reprendre tôt (terminer la pause)"))
         );
 
-        session.tick(Duration::from_secs(5 * 60), rushknow_core::VadSignal::Silence);
+        session.tick(Duration::from_secs(10 * 60), rushknow_core::VadSignal::Silence);
         let awaiting = SessionUiSnapshot::from_session(&session);
         assert_eq!(awaiting.state, SessionState::AwaitingResume);
         assert_eq!(awaiting.break_remaining, None);
         assert_eq!(
-            overlay_break_action(SessionState::AwaitingResume),
+            overlay_break_action(SessionState::AwaitingResume, BreakSuggestionState::None),
             Some(("▶", "Reprendre le prochain bloc"))
         );
     }

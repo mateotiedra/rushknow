@@ -13,6 +13,8 @@ pub use config::{
 };
 pub use nudge::{NudgeEvent, NudgePolicy, NudgeTickOutcome, NudgeTone, SplitMix64, DEFAULT_SEED};
 pub use preset::{Preset, PresetConfig};
-pub use session::{Session, SessionEvent, SessionState};
+pub use session::{
+    BreakSuggestionReason, BreakSuggestionState, Session, SessionEvent, SessionState,
+};
 pub use transcript::{encode_wav_pcm16, AudioSegment, SegmenterConfig, SpeechSegmenter};
 pub use vad::{VadPort, VadSignal};

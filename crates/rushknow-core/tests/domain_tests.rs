@@ -1181,3 +1181,204 @@ fn break_expiry_enters_awaiting_resume_without_nudges_and_resumes_or_pauses_on_t
         session.preset_config().grace_period
     );
 }
+
+#[test]
+fn fixed_mode_respects_min_block_duration_and_suggests_at_interval() {
+    use rushknow_core::{
+        BreakKind, BreakSuggestionReason, BreakSuggestionState, FocusConfig, FocusMode,
+    };
+
+    let cfg = FocusConfig {
+        mode: FocusMode::Fixed,
+        min_block_mins: 20,
+        target_block_mins: 15, // below min_block_mins to prove min gate wins
+        max_block_mins: 50,
+        fixed_short_break_mins: 5,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 42, cfg);
+    session.start();
+
+    // At 15 min (past target, below min), no suggestion may fire even at a safe boundary.
+    let early = session.tick(secs(15 * 60), VadSignal::Speech);
+    assert!(early
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+
+    // Reach 20 min (min_block_mins) while speaking: staged as Pending, not emitted mid-speech.
+    let at_min_speaking = session.tick(secs(5 * 60), VadSignal::Speech);
+    assert!(at_min_speaking
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Pending
+    );
+    assert_eq!(
+        session.break_suggestion_reason(),
+        Some(BreakSuggestionReason::FixedInterval)
+    );
+
+    // Returning to listening silence (safe boundary) emits the Break Suggestion.
+    let silence_step = session.preset_config().pause_tolerance;
+    let at_boundary = session.tick(secs(120).max(silence_step), VadSignal::Silence);
+    assert!(at_boundary.contains(&SessionEvent::BreakSuggested {
+        kind: BreakKind::Short,
+        duration: secs(5 * 60),
+        reason: BreakSuggestionReason::FixedInterval,
+    }));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+    assert_eq!(
+        session.break_suggestion_reason(),
+        Some(BreakSuggestionReason::FixedInterval)
+    );
+}
+
+#[test]
+fn adaptive_ceiling_defers_during_speech_burst_and_thinking_window_until_safe_boundary() {
+    use rushknow_core::{BreakKind, BreakSuggestionReason, BreakSuggestionState};
+
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+
+    // Reach the 50-minute hard ceiling while actively speaking.
+    let mid_speech = session.tick(secs(50 * 60), VadSignal::Speech);
+    assert!(mid_speech
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Pending
+    );
+    assert_eq!(
+        session.break_suggestion_reason(),
+        Some(BreakSuggestionReason::HardCeiling)
+    );
+
+    // Silence that returns to Listening (without depleting Pause Budget) emits at safe boundary.
+    let to_listening = session.tick(secs(2), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::Listening);
+    assert!(to_listening.contains(&SessionEvent::BreakSuggested {
+        kind: BreakKind::Short,
+        duration: secs(10 * 60), // 20% of 50m = 10m
+        reason: BreakSuggestionReason::HardCeiling,
+    }));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+
+    // Fresh session: crossing hard ceiling inside a Thinking Window stays Pending until it ends.
+    let mut s2 = Session::new(Preset::Normal);
+    s2.start();
+    s2.tick(secs(49 * 60), VadSignal::Speech);
+    s2.start_thinking(Some(secs(120)));
+    let in_thinking = s2.tick(secs(90), VadSignal::Silence);
+    assert_eq!(s2.state(), SessionState::Thinking);
+    assert!(in_thinking
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(s2.break_suggestion_state(), BreakSuggestionState::Pending);
+
+    // When the Thinking Window ends and enters Nudging (safe boundary), suggestion emits.
+    let think_end = s2.tick(secs(30), VadSignal::Silence);
+    assert_eq!(s2.state(), SessionState::Nudging);
+    assert!(think_end.contains(&SessionEvent::BreakSuggested {
+        kind: BreakKind::Short,
+        duration: secs(10 * 60),
+        reason: BreakSuggestionReason::HardCeiling,
+    }));
+    assert_eq!(s2.break_suggestion_state(), BreakSuggestionState::Active);
+}
+
+#[test]
+fn resuming_speech_burst_auto_dismisses_active_suggestion_and_snooze_cooldown_gates_reoffer() {
+    use rushknow_core::{BreakSuggestionReason, BreakSuggestionState, FocusConfig};
+
+    let cfg = FocusConfig {
+        snooze_mins: 5,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 7, cfg);
+    let warmup = session.preset_config().warmup_threshold;
+    session.start();
+
+    // Hit 50-min hard ceiling, then pause to Listening so suggestion becomes Active.
+    session.tick(secs(50 * 60), VadSignal::Speech);
+    session.tick(secs(2), VadSignal::Silence);
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+
+    // Short isolated speech below warmup does not dismiss the active suggestion.
+    let short_ev = session.tick(warmup / 2, VadSignal::Speech);
+    assert!(!short_ev.contains(&SessionEvent::BreakSuggestionDismissed));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+
+    // Crossing warmup starts a Speech Burst -> auto-dismisses and starts 5 min snooze cooldown.
+    let burst_ev = session.tick(warmup, VadSignal::Speech);
+    assert!(burst_ev.contains(&SessionEvent::SpeechBurstStarted));
+    assert!(burst_ev.contains(&SessionEvent::BreakSuggestionDismissed));
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+    assert_eq!(session.snooze_remaining(), secs(5 * 60));
+
+    // During snooze cooldown, even returning to Listening silence emits nothing.
+    session.tick(secs(4 * 60), VadSignal::Speech);
+    let during_cooldown = session.tick(secs(2), VadSignal::Silence);
+    assert!(during_cooldown
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+    assert!(session.snooze_remaining() > Duration::ZERO);
+
+    // Exhaust remaining cooldown, then return to safe boundary -> suggestion fires again.
+    session.tick(secs(60), VadSignal::Speech);
+    let after_cooldown = session.tick(secs(2), VadSignal::Silence);
+    assert!(after_cooldown
+        .iter()
+        .any(|e| matches!(e, SessionEvent::BreakSuggested {
+            reason: BreakSuggestionReason::HardCeiling,
+            ..
+        })));
+    assert_eq!(
+        session.break_suggestion_state(),
+        BreakSuggestionState::Active
+    );
+
+    // Explicit snooze clears Active suggestion and starts cooldown again.
+    let snooze_ev = session.snooze();
+    assert_eq!(snooze_ev, vec![SessionEvent::BreakSuggestionDismissed]);
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+    assert_eq!(session.snooze_remaining(), secs(5 * 60));
+    // Snoozing again when nothing is pending/active is a no-op.
+    assert!(session.snooze().is_empty());
+}
+
+#[test]
+fn disabled_focus_config_never_suggests_breaks() {
+    use rushknow_core::{BreakSuggestionState, FocusConfig};
+
+    let cfg = FocusConfig {
+        enabled: false,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 1, cfg);
+    session.start();
+    let ev = session.tick(secs(60 * 60), VadSignal::Speech);
+    assert!(ev
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    let ev2 = session.tick(secs(2), VadSignal::Silence);
+    assert!(ev2
+        .iter()
+        .all(|e| !matches!(e, SessionEvent::BreakSuggested { .. })));
+    assert_eq!(session.break_suggestion_state(), BreakSuggestionState::None);
+}

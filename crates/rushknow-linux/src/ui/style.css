@@ -20,8 +20,18 @@ window.rushknow-overlay-window.background {
 .rushknow-overlay:hover,
 .rushknow-overlay.is-hovered,
 .rushknow-overlay.is-pre-alert,
+.rushknow-overlay.is-break-suggested,
 .rushknow-overlay.state-nudging {
     opacity: 1.0;
+}
+
+.rushknow-overlay.is-break-pending {
+    border-color: rgba(125, 207, 255, 0.55);
+}
+
+.rushknow-overlay.is-break-suggested {
+    border-color: rgba(125, 207, 255, 0.9);
+    box-shadow: 0 0 10px rgba(125, 207, 255, 0.28);
 }
 
 .rushknow-overlay.is-pre-alert {
@@ -278,6 +288,16 @@ window.rushknow-drag-canvas.background {
 .rushknow-btn-think:hover {
     background: rgba(187, 154, 247, 0.3);
     border-color: rgba(187, 154, 247, 0.65);
+}
+
+.rushknow-btn-snooze {
+    background: rgba(125, 207, 255, 0.14);
+    border-color: rgba(125, 207, 255, 0.35);
+}
+
+.rushknow-btn-snooze:hover {
+    background: rgba(125, 207, 255, 0.28);
+    border-color: rgba(125, 207, 255, 0.65);
 }
 
 .rushknow-session-state-label {

@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::PauseBudget;
-use crate::config::{BreakKind, FocusConfig};
+use crate::config::{BreakKind, FocusConfig, FocusMode};
 use crate::nudge::{NudgeEvent, NudgePolicy, NudgeTickOutcome, NudgeTone, DEFAULT_SEED};
 use crate::preset::{Preset, PresetConfig};
 use crate::vad::VadSignal;
@@ -22,6 +22,24 @@ pub enum SessionState {
     AwaitingResume,
 }
 
+/// Why a Break Suggestion was staged or emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BreakSuggestionReason {
+    HardCeiling,
+    FixedInterval,
+}
+
+/// Lifecycle state of the current Focus Block's Break Suggestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BreakSuggestionState {
+    #[default]
+    None,
+    /// Staged during a Speech Burst or Thinking Window, awaiting a safe boundary.
+    Pending,
+    /// Actively surfaced on the Overlay and emitted at a safe boundary.
+    Active,
+}
+
 /// Events emitted by [`Session`] transitions and ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionEvent {
@@ -36,6 +54,12 @@ pub enum SessionEvent {
     FocusBlockStarted {
         block_number: u32,
     },
+    BreakSuggested {
+        kind: BreakKind,
+        duration: Duration,
+        reason: BreakSuggestionReason,
+    },
+    BreakSuggestionDismissed,
     BreakStarted {
         kind: BreakKind,
         duration: Duration,
@@ -63,6 +87,9 @@ pub struct Session {
     break_remaining: Duration,
     break_total: Duration,
     awaiting_resume_elapsed: Duration,
+    break_suggestion: BreakSuggestionState,
+    break_suggestion_reason: Option<BreakSuggestionReason>,
+    snooze_remaining: Duration,
 }
 
 impl Session {
@@ -94,6 +121,9 @@ impl Session {
             break_remaining: Duration::ZERO,
             break_total: Duration::ZERO,
             awaiting_resume_elapsed: Duration::ZERO,
+            break_suggestion: BreakSuggestionState::None,
+            break_suggestion_reason: None,
+            snooze_remaining: Duration::ZERO,
         }
     }
 
@@ -220,6 +250,26 @@ impl Session {
 
     pub fn awaiting_resume_elapsed(&self) -> Duration {
         self.awaiting_resume_elapsed
+    }
+
+    pub fn break_suggestion_state(&self) -> BreakSuggestionState {
+        self.break_suggestion
+    }
+
+    pub fn break_suggestion_reason(&self) -> Option<BreakSuggestionReason> {
+        self.break_suggestion_reason
+    }
+
+    pub fn snooze_remaining(&self) -> Duration {
+        self.snooze_remaining
+    }
+
+    /// Defers a pending or active Break Suggestion and starts the configured snooze cooldown.
+    pub fn snooze(&mut self) -> Vec<SessionEvent> {
+        if self.break_suggestion == BreakSuggestionState::None {
+            return Vec::new();
+        }
+        self.dismiss_break_suggestion_with_cooldown()
     }
 
     /// Returns `true` when the session is actively monitoring speech, thinking, or nudging.
@@ -447,6 +497,10 @@ impl Session {
             )
         {
             self.focus_block_elapsed = self.focus_block_elapsed.saturating_add(dt);
+            if !self.snooze_remaining.is_zero() {
+                self.snooze_remaining = self.snooze_remaining.saturating_sub(dt);
+            }
+            self.maybe_stage_break_suggestion();
         }
 
         match vad {
@@ -488,6 +542,9 @@ impl Session {
                         self.needs_recovery_floor = false;
                     }
                     events.push(SessionEvent::SpeechBurstStarted);
+                    if self.break_suggestion == BreakSuggestionState::Active {
+                        events.extend(self.dismiss_break_suggestion_with_cooldown());
+                    }
                 }
                 if self.budget.remaining() > self.preset_config().pre_alert_lead {
                     self.pre_alert_emitted = false;
@@ -513,6 +570,7 @@ impl Session {
                     if depleted {
                         self.enter_nudging(NudgeTone::CheckIn, &mut events);
                     } else if self.state == SessionState::Listening {
+                        self.maybe_emit_break_suggestion(&mut events);
                         self.maybe_emit_pre_alert(&mut events);
                     }
                 }
@@ -520,6 +578,7 @@ impl Session {
                     if self.budget.record_silence(dt) {
                         self.enter_nudging(NudgeTone::CheckIn, &mut events);
                     } else {
+                        self.maybe_emit_break_suggestion(&mut events);
                         self.maybe_emit_pre_alert(&mut events);
                     }
                 }
@@ -583,6 +642,9 @@ impl Session {
         self.break_remaining = Duration::ZERO;
         self.break_total = Duration::ZERO;
         self.awaiting_resume_elapsed = Duration::ZERO;
+        self.break_suggestion = BreakSuggestionState::None;
+        self.break_suggestion_reason = None;
+        self.snooze_remaining = Duration::ZERO;
     }
 
     fn clear_ephemeral_state(&mut self) {
@@ -590,6 +652,61 @@ impl Session {
         self.pre_alert_emitted = false;
         self.thinking_remaining = Duration::ZERO;
         self.thinking_total = Duration::ZERO;
+        self.break_suggestion = BreakSuggestionState::None;
+        self.break_suggestion_reason = None;
+    }
+
+    fn maybe_stage_break_suggestion(&mut self) {
+        if !self.focus_config.enabled
+            || self.break_suggestion != BreakSuggestionState::None
+            || !self.snooze_remaining.is_zero()
+            || self.focus_block_elapsed < self.focus_config.min_block_duration()
+        {
+            return;
+        }
+        let reason = match self.focus_config.mode {
+            FocusMode::Fixed => {
+                (self.focus_block_elapsed >= self.focus_config.target_block_duration())
+                    .then_some(BreakSuggestionReason::FixedInterval)
+            }
+            FocusMode::Adaptive => {
+                (self.focus_block_elapsed >= self.focus_config.max_block_duration())
+                    .then_some(BreakSuggestionReason::HardCeiling)
+            }
+        };
+        if let Some(reason) = reason {
+            self.break_suggestion = BreakSuggestionState::Pending;
+            self.break_suggestion_reason = Some(reason);
+        }
+    }
+
+    fn maybe_emit_break_suggestion(&mut self, events: &mut Vec<SessionEvent>) {
+        if self.break_suggestion != BreakSuggestionState::Pending
+            || !self.snooze_remaining.is_zero()
+        {
+            return;
+        }
+        let Some(reason) = self.break_suggestion_reason else {
+            self.break_suggestion = BreakSuggestionState::None;
+            return;
+        };
+        self.break_suggestion = BreakSuggestionState::Active;
+        let next_block_count = self.completed_blocks_in_cycle.saturating_add(1);
+        let (kind, duration) = self
+            .focus_config
+            .next_break_duration(next_block_count, self.focus_block_elapsed);
+        events.push(SessionEvent::BreakSuggested {
+            kind,
+            duration,
+            reason,
+        });
+    }
+
+    fn dismiss_break_suggestion_with_cooldown(&mut self) -> Vec<SessionEvent> {
+        self.break_suggestion = BreakSuggestionState::None;
+        self.break_suggestion_reason = None;
+        self.snooze_remaining = self.focus_config.snooze_duration();
+        vec![SessionEvent::BreakSuggestionDismissed]
     }
 
     fn enter_nudging(&mut self, first_tone: NudgeTone, events: &mut Vec<SessionEvent>) {
@@ -602,6 +719,7 @@ impl Session {
         events.push(SessionEvent::Nudge(
             self.nudge_policy.trigger_with_tone(first_tone),
         ));
+        self.maybe_emit_break_suggestion(events);
     }
 
     fn maybe_emit_pre_alert(&mut self, events: &mut Vec<SessionEvent>) {

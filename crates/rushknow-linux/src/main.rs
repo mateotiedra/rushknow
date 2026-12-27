@@ -18,7 +18,9 @@ use gtk4::prelude::*;
 use gtk4::Application;
 use rushknow_core::config::{BreakKind, OverlayPosition, TranscriptionConfig};
 use rushknow_core::preset::Preset;
-use rushknow_core::{NudgeTone, Session, SessionEvent, SessionState, VadSignal, DEFAULT_SEED};
+use rushknow_core::{
+    BreakSuggestionState, NudgeTone, Session, SessionEvent, SessionState, VadSignal, DEFAULT_SEED,
+};
 
 use audio::{detect_pipewire_aec_status, AecStatus, MicCapture, NudgePlayer, VadEngine, VadPollOutcome};
 use ipc::{send_command, IpcCommand, IpcServer};
@@ -54,6 +56,8 @@ enum CliCommand {
     },
     /// Démarre une pause de récupération immédiatement
     Break,
+    /// Reporte une suggestion de pause active (cooldown snooze)
+    Snooze,
     /// Met la session active en pause
     Pause,
     /// Arrête la session en cours
@@ -70,6 +74,7 @@ impl From<CliCommand> for IpcCommand {
             CliCommand::Toggle => IpcCommand::Toggle,
             CliCommand::Think { seconds } => IpcCommand::Think(seconds),
             CliCommand::Break => IpcCommand::Break,
+            CliCommand::Snooze => IpcCommand::Snooze,
             CliCommand::Pause => IpcCommand::Pause,
             CliCommand::Stop => IpcCommand::Stop,
             CliCommand::Status => IpcCommand::Status,
@@ -171,6 +176,11 @@ impl AppState {
     fn take_break(&mut self) {
         self.player.stop();
         self.session.start_break();
+        self.refresh_overlay();
+    }
+
+    fn snooze(&mut self) {
+        self.session.snooze();
         self.refresh_overlay();
     }
 
@@ -391,6 +401,15 @@ fn format_session_status(session: &Session, transcript_ready: bool) -> String {
         let break_secs = session.break_remaining().as_secs_f64().ceil() as u64;
         line.push_str(&format!(" break={kind}:{break_secs}s"));
     }
+    match session.break_suggestion_state() {
+        BreakSuggestionState::None => {}
+        BreakSuggestionState::Pending => line.push_str(" suggestion=pending"),
+        BreakSuggestionState::Active => line.push_str(" suggestion=active"),
+    }
+    if !session.snooze_remaining().is_zero() {
+        let snooze_secs = session.snooze_remaining().as_secs_f64().ceil() as u64;
+        line.push_str(&format!(" snooze={snooze_secs}s"));
+    }
     line.push_str(&format!(
         " nudges={} transcript={transcript}",
         session.nudge_count()
@@ -483,6 +502,10 @@ fn main() -> std::process::ExitCode {
         let on_break: Rc<dyn Fn()> = {
             let state = Rc::clone(&state_for_activate);
             Rc::new(move || state.borrow_mut().toggle_break())
+        };
+        let on_snooze: Rc<dyn Fn()> = {
+            let state = Rc::clone(&state_for_activate);
+            Rc::new(move || state.borrow_mut().snooze())
         };
         let on_stop: Rc<dyn Fn()> = {
             let state = Rc::clone(&state_for_activate);
@@ -597,6 +620,7 @@ fn main() -> std::process::ExitCode {
                 on_toggle,
                 on_think,
                 on_break,
+                on_snooze,
                 on_maximize,
                 on_quit,
                 on_position_changed,
@@ -649,6 +673,10 @@ fn main() -> std::process::ExitCode {
                         }
                         IpcCommand::Break => {
                             s.take_break();
+                            s.status_text()
+                        }
+                        IpcCommand::Snooze => {
+                            s.snooze();
                             s.status_text()
                         }
                         IpcCommand::Pause => {
@@ -709,6 +737,30 @@ mod tests {
     fn cli_parses_break_subcommand() {
         let cli = Cli::try_parse_from(["rushknow", "break"]).expect("break should parse");
         assert_eq!(IpcCommand::from(cli.command.unwrap()), IpcCommand::Break);
+    }
+
+    #[test]
+    fn cli_parses_snooze_subcommand() {
+        let cli = Cli::try_parse_from(["rushknow", "snooze"]).expect("snooze should parse");
+        assert_eq!(IpcCommand::from(cli.command.unwrap()), IpcCommand::Snooze);
+    }
+
+    #[test]
+    fn status_reports_break_suggestion_and_snooze_state() {
+        let mut session = Session::new(Preset::Normal);
+        session.start();
+        session.tick(Duration::from_secs(50 * 60), VadSignal::Speech);
+        let pending = format_session_status(&session, true);
+        assert!(pending.contains("suggestion=pending"));
+
+        session.tick(Duration::from_secs(2), VadSignal::Silence);
+        let active = format_session_status(&session, true);
+        assert!(active.contains("suggestion=active"));
+
+        session.snooze();
+        let snoozed = format_session_status(&session, true);
+        assert!(!snoozed.contains("suggestion="));
+        assert!(snoozed.contains("snooze=300s"));
     }
 
     #[test]

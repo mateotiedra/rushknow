@@ -14,9 +14,10 @@ use rushknow_core::config::{OverlayEdge, OverlayPosition};
 use rushknow_core::session::SessionState;
 
 use super::{
-    apply_momentum_class, apply_pre_alert_class, apply_session_state_class,
-    format_focus_block_progress, format_thinking_countdown, momentum_css_class,
-    overlay_break_action, session_ui_state, SessionUiSnapshot,
+    apply_break_suggestion_class, apply_momentum_class, apply_pre_alert_class,
+    apply_session_state_class, format_focus_block_progress, format_thinking_countdown,
+    momentum_css_class, overlay_break_action, overlay_snooze_visible, session_ui_state,
+    SessionUiSnapshot,
 };
 
 const EDGE_MARGIN: i32 = 12;
@@ -35,6 +36,7 @@ pub struct OverlayCallbacks {
     pub on_toggle: Rc<dyn Fn()>,
     pub on_think: Rc<dyn Fn()>,
     pub on_break: Rc<dyn Fn()>,
+    pub on_snooze: Rc<dyn Fn()>,
     pub on_maximize: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
     pub on_position_changed: Rc<dyn Fn(OverlayPosition)>,
@@ -117,6 +119,7 @@ pub struct OverlayWindow {
     block_label: Label,
     toggle_btn: Button,
     break_btn: Button,
+    snooze_btn: Button,
 }
 
 impl OverlayWindow {
@@ -244,6 +247,17 @@ impl OverlayWindow {
         }
         content_box.append(&break_btn);
 
+        let snooze_btn = Button::with_label("⏱");
+        snooze_btn.add_css_class("rushknow-btn");
+        snooze_btn.add_css_class("rushknow-btn-snooze");
+        snooze_btn.set_tooltip_text(Some("Reporter la pause (snooze)"));
+        snooze_btn.set_visible(false);
+        {
+            let on_snooze = Rc::clone(&callbacks.on_snooze);
+            snooze_btn.connect_clicked(move |_| (on_snooze)());
+        }
+        content_box.append(&snooze_btn);
+
         let maximize_btn = Button::with_label("□");
         maximize_btn.add_css_class("rushknow-btn");
         maximize_btn.add_css_class("rushknow-btn-maximize");
@@ -365,6 +379,7 @@ impl OverlayWindow {
             block_label,
             toggle_btn,
             break_btn,
+            snooze_btn,
         }
     }
 
@@ -372,6 +387,7 @@ impl OverlayWindow {
         let meta = session_ui_state(snapshot.state);
         apply_session_state_class(&self.container, meta.css_class);
         apply_pre_alert_class(&self.container, snapshot.is_pre_alert);
+        apply_break_suggestion_class(&self.container, snapshot.break_suggestion);
         apply_momentum_class(
             &self.container,
             momentum_css_class(
@@ -409,13 +425,16 @@ impl OverlayWindow {
             self.block_label.set_visible(false);
         }
 
-        if let Some((icon, tooltip)) = overlay_break_action(snapshot.state) {
+        if let Some((icon, tooltip)) = overlay_break_action(snapshot.state, snapshot.break_suggestion)
+        {
             self.break_btn.set_label(icon);
             self.break_btn.set_tooltip_text(Some(tooltip));
             self.break_btn.set_visible(true);
         } else {
             self.break_btn.set_visible(false);
         }
+        self.snooze_btn
+            .set_visible(overlay_snooze_visible(snapshot.break_suggestion));
 
         self.toggle_btn.set_label(meta.compact_toggle_icon);
     }
