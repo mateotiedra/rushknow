@@ -20,14 +20,42 @@ const FALLBACK_SCREEN_H: f64 = 1080.0;
 // Approximate rendered pill dimensions used for edge alignment and preview sizing
 // before a widget has been allocated in a given orientation.
 const VERTICAL_PILL_W: f64 = 68.0;
-const VERTICAL_PILL_H: f64 = 280.0;
-const HORIZONTAL_PILL_W: f64 = 320.0;
+const VERTICAL_PILL_H: f64 = 316.0;
+const HORIZONTAL_PILL_W: f64 = 356.0;
 const HORIZONTAL_PILL_H: f64 = 52.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptIndicatorState {
+    Disabled,
+    Idle,
+    Transcribing,
+    Error,
+}
+
+impl TranscriptIndicatorState {
+    pub fn css_class(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled | Self::Idle => None,
+            Self::Transcribing => Some("rushknow-btn-transcribing"),
+            Self::Error => Some("rushknow-btn-error"),
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Disabled => "Transcript (désactivé dans les réglages)",
+            Self::Idle => "Voir le transcript",
+            Self::Transcribing => "Transcript (transcription en cours...)",
+            Self::Error => "Transcript (erreur récente, cliquer pour voir)",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct OverlayCallbacks {
     pub on_toggle: Rc<dyn Fn()>,
     pub on_stop: Rc<dyn Fn()>,
+    pub on_transcript: Rc<dyn Fn()>,
     pub on_settings: Rc<dyn Fn()>,
     pub on_position_changed: Rc<dyn Fn(OverlayPosition)>,
 }
@@ -110,6 +138,7 @@ pub struct OverlayWindow {
     budget_label: Label,
     toggle_btn: Button,
     stop_btn: Button,
+    transcript_btn: Button,
 }
 
 impl OverlayWindow {
@@ -186,6 +215,15 @@ impl OverlayWindow {
             stop_btn.connect_clicked(move |_| (on_stop)());
         }
         container.append(&stop_btn);
+
+        let transcript_btn = Button::with_label("📝");
+        transcript_btn.add_css_class("rushknow-btn");
+        transcript_btn.set_tooltip_text(Some("Voir le dernier transcript"));
+        {
+            let on_transcript = Rc::clone(&callbacks.on_transcript);
+            transcript_btn.connect_clicked(move |_| (on_transcript)());
+        }
+        container.append(&transcript_btn);
 
         let settings_btn = Button::with_label("⚙");
         settings_btn.add_css_class("rushknow-btn");
@@ -308,7 +346,18 @@ impl OverlayWindow {
             budget_label,
             toggle_btn,
             stop_btn,
+            transcript_btn,
         }
+    }
+
+    pub fn update_transcript_indicator(&self, state: TranscriptIndicatorState) {
+        self.transcript_btn
+            .remove_css_class("rushknow-btn-transcribing");
+        self.transcript_btn.remove_css_class("rushknow-btn-error");
+        if let Some(css_class) = state.css_class() {
+            self.transcript_btn.add_css_class(css_class);
+        }
+        self.transcript_btn.set_tooltip_text(Some(state.tooltip()));
     }
 
     pub fn update(&self, state: SessionState, budget_ratio: f64, remaining_secs: f64) {
@@ -618,5 +667,29 @@ mod tests {
         );
         assert!((bx - (sw - HORIZONTAL_PILL_W) * 0.5).abs() < f64::EPSILON);
         assert!((by - (sh - HORIZONTAL_PILL_H - m)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn transcript_indicator_state_maps_css_and_tooltips() {
+        assert_eq!(TranscriptIndicatorState::Disabled.css_class(), None);
+        assert_eq!(TranscriptIndicatorState::Idle.css_class(), None);
+        assert_eq!(
+            TranscriptIndicatorState::Transcribing.css_class(),
+            Some("rushknow-btn-transcribing")
+        );
+        assert_eq!(
+            TranscriptIndicatorState::Error.css_class(),
+            Some("rushknow-btn-error")
+        );
+        assert!(TranscriptIndicatorState::Disabled
+            .tooltip()
+            .contains("désactivé"));
+        assert!(TranscriptIndicatorState::Idle.tooltip().contains("Voir"));
+        assert!(TranscriptIndicatorState::Transcribing
+            .tooltip()
+            .contains("en cours"));
+        assert!(TranscriptIndicatorState::Error
+            .tooltip()
+            .contains("erreur"));
     }
 }

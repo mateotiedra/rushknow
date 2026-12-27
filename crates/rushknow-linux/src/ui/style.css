@@ -219,3 +219,49 @@ window.rushknow-settings-window {
     font-size: 11px;
     color: rgba(230, 233, 242, 0.68);
 }
+
+.rushknow-btn-transcribing {
+    background: rgba(74, 222, 128, 0.22);
+    border-color: rgba(74, 222, 128, 0.6);
+}
+
+.rushknow-btn-error {
+    background: rgba(247, 118, 142, 0.22);
+    border-color: rgba(247, 118, 142, 0.65);
+}
+
+.rushknow-entry,
+.rushknow-entry text {
+    background-color: rgba(0, 0, 0, 0.26);
+    color: #e6e9f2;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    padding: 5px 8px;
+    font-size: 12px;
+}
+
+.rushknow-entry:focus-within {
+    border-color: #7aa2f7;
+}
+
+.rushknow-transcript-scroll {
+    background-color: rgba(0, 0, 0, 0.26);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+}
+
+textview.rushknow-transcript-view,
+textview.rushknow-transcript-view text {
+    background-color: transparent;
+    color: #e6e9f2;
+    font-size: 12px;
+}
+
+switch {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+}
+
+switch:checked {
+    background-color: #7aa2f7;
+}

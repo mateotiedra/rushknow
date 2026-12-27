@@ -146,25 +146,18 @@ impl VadEngine {
         self.scratch.extend(samples.iter().copied());
     }
 
-    fn discard_pending_audio(&mut self) {
-        self.scratch.clear();
-        if let Some(buf) = &self.source_buffer {
-            if let Ok(mut queue) = buf.lock() {
-                queue.clear();
-            }
-        }
-        self.vad.reset();
-    }
-}
-
-impl VadPort for VadEngine {
-    fn poll(&mut self) -> VadSignal {
+    /// Evaluates newly captured samples and returns both the [`VadSignal`] and the raw
+    /// 16 kHz mono PCM samples drained from the capture buffer.
+    ///
+    /// When muted, pending audio is discarded and `(VadSignal::Muted, Vec::new())` is returned
+    /// so nudge playback never leaks into the transcript.
+    pub fn poll_with_samples(&mut self) -> (VadSignal, Vec<f32>) {
         if self.is_muted() {
             if !self.was_muted {
                 self.was_muted = true;
             }
             self.discard_pending_audio();
-            return VadSignal::Muted;
+            return (VadSignal::Muted, Vec::new());
         }
 
         if self.was_muted {
@@ -179,8 +172,25 @@ impl VadPort for VadEngine {
         }
 
         let signal = self.vad.process_samples(&self.scratch);
+        let samples = std::mem::take(&mut self.scratch);
+        self.scratch.reserve(FRAME_LEN * 4);
+        (signal, samples)
+    }
+
+    fn discard_pending_audio(&mut self) {
         self.scratch.clear();
-        signal
+        if let Some(buf) = &self.source_buffer {
+            if let Ok(mut queue) = buf.lock() {
+                queue.clear();
+            }
+        }
+        self.vad.reset();
+    }
+}
+
+impl VadPort for VadEngine {
+    fn poll(&mut self) -> VadSignal {
+        self.poll_with_samples().0
     }
 }
 
@@ -207,5 +217,25 @@ mod tests {
 
         mute.store(false, Ordering::Release);
         assert_eq!(engine.poll(), VadSignal::Silence);
+    }
+
+    #[test]
+    fn poll_with_samples_returns_drained_audio_when_unmuted_and_empty_when_muted() {
+        let mute = Arc::new(AtomicBool::new(false));
+        let input = vec![0.05f32; FRAME_LEN];
+        let buffer = Arc::new(Mutex::new(VecDeque::from(input.clone())));
+        let mut engine = VadEngine::from_buffer(Arc::clone(&buffer), Arc::clone(&mute));
+
+        let (sig, drained) = engine.poll_with_samples();
+        assert_eq!(sig, VadSignal::Silence);
+        assert_eq!(drained, input);
+        assert!(buffer.lock().unwrap().is_empty());
+
+        buffer.lock().unwrap().extend(vec![0.4f32; FRAME_LEN]);
+        mute.store(true, Ordering::Release);
+        let (sig_muted, drained_muted) = engine.poll_with_samples();
+        assert_eq!(sig_muted, VadSignal::Muted);
+        assert!(drained_muted.is_empty());
+        assert!(buffer.lock().unwrap().is_empty());
     }
 }

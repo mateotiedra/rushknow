@@ -98,7 +98,7 @@ pub fn save_to_path(path: &Path, cfg: &AppConfig) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rushknow_core::config::{OverlayEdge, OverlayPosition};
+    use rushknow_core::config::{OverlayEdge, OverlayPosition, TranscriptionConfig};
     use rushknow_core::preset::Preset;
 
     #[test]
@@ -116,6 +116,15 @@ mod tests {
                 offset: 0.25,
             },
             preferred_mic: None,
+            transcription: TranscriptionConfig {
+                enabled: false,
+                api_base_url: "http://127.0.0.1:9999/v1".to_string(),
+                model: "custom/model".to_string(),
+                api_key: Some("secret".to_string()),
+                language: "en".to_string(),
+                keyterms: "PipeWire, Rust".to_string(),
+                output_dir: Some("~/notes".to_string()),
+            },
         };
 
         save_to_path(&path, &cfg).expect("save should succeed");
@@ -124,6 +133,57 @@ mod tests {
         assert_eq!(loaded.preset, Preset::Strict);
         assert_eq!(loaded.overlay_position.edge, OverlayEdge::Right);
         assert!((loaded.overlay_position.offset - 0.25).abs() < f64::EPSILON);
+        assert_eq!(loaded.transcription, cfg.transcription);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_transcription_uses_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "rushknow-legacy-config-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir should succeed");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "preset = \"Souple\"\n\n[overlay_position]\nedge = \"Right\"\noffset = 0.5\n",
+        )
+        .expect("write should succeed");
+
+        let loaded = load_from_path(&path).expect("load should succeed");
+        assert_eq!(loaded.preset, Preset::Souple);
+        assert_eq!(loaded.transcription, TranscriptionConfig::default());
+        assert_eq!(loaded.transcription.language, "fr");
+        assert_eq!(loaded.transcription.normalized_language(), Some("fr"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_detect_language_roundtrips_through_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "rushknow-autolang-config-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.toml");
+
+        let cfg = AppConfig {
+            transcription: TranscriptionConfig {
+                language: String::new(),
+                ..TranscriptionConfig::default()
+            },
+            ..AppConfig::default()
+        };
+
+        save_to_path(&path, &cfg).expect("save should succeed");
+        let raw = fs::read_to_string(&path).expect("read should succeed");
+        assert!(raw.contains("language = \"\""));
+
+        let loaded = load_from_path(&path).expect("load should succeed");
+        assert_eq!(loaded.transcription.language, "");
+        assert_eq!(loaded.transcription.normalized_language(), None);
 
         let _ = fs::remove_dir_all(&dir);
     }
