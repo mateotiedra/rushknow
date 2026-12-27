@@ -1207,3 +1207,21 @@ fn disabling_focus_blocks_mid_session_reverts_to_unbounded_revision() {
     assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
     assert_eq!(session.focus_block_progress(), 0.0);
 }
+
+#[test]
+fn formats_short_and_long_break_markers() {
+    use rushknow_core::transcript::format_break_marker;
+    use rushknow_core::BreakKind;
+
+    let short_marker = format_break_marker(BreakKind::Short, secs(5 * 60));
+    assert!(short_marker.contains("Pause courte"));
+    assert!(short_marker.contains("05:00"));
+    assert!(short_marker.starts_with("---\n"));
+    assert!(short_marker.ends_with("\n\n"));
+
+    let long_marker = format_break_marker(BreakKind::Long, secs(15 * 60));
+    assert!(long_marker.contains("Pause longue"));
+    assert!(long_marker.contains("15:00"));
+    assert!(long_marker.starts_with("---\n"));
+    assert!(long_marker.ends_with("\n\n"));
+}

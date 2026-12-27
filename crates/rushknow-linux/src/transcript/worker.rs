@@ -25,6 +25,12 @@ pub enum TranscriptEvent {
         segment_count: usize,
         full_markdown: String,
     },
+    MarkerAppended {
+        session_id: u64,
+        path: PathBuf,
+        segment_count: usize,
+        full_markdown: String,
+    },
     SessionFinished {
         session_id: u64,
         path: Option<PathBuf>,
@@ -41,6 +47,7 @@ impl TranscriptEvent {
     pub fn session_id(&self) -> u64 {
         match self {
             Self::SegmentTranscribed { session_id, .. }
+            | Self::MarkerAppended { session_id, .. }
             | Self::SessionFinished { session_id, .. }
             | Self::Error { session_id, .. } => *session_id,
         }
@@ -58,6 +65,10 @@ enum WorkerCommand {
         segment: AudioSegment,
         config: TranscriptionConfig,
     },
+    AppendBreakMarker {
+        session_id: u64,
+        marker_markdown: String,
+    },
     FinishSession {
         session_id: u64,
         duration_ms: u64,
@@ -73,6 +84,7 @@ struct ActiveWriterState {
     file_created: bool,
     segment_count: usize,
     full_markdown: String,
+    pending_markers: String,
     last_text_tail: Option<String>,
 }
 
@@ -85,6 +97,7 @@ impl ActiveWriterState {
             file_created: false,
             segment_count: 0,
             full_markdown: String::new(),
+            pending_markers: String::new(),
             last_text_tail: None,
         }
     }
@@ -97,6 +110,29 @@ impl ActiveWriterState {
                 file.write_all(content.as_bytes())?;
                 file.flush()
             })
+    }
+
+    fn append_marker(&mut self, marker_markdown: &str) -> Option<TranscriptEvent> {
+        if marker_markdown.is_empty() {
+            return None;
+        }
+        if !self.file_created {
+            self.pending_markers.push_str(marker_markdown);
+            return None;
+        }
+        if let Err(err) = self.append_to_disk(marker_markdown) {
+            return Some(TranscriptEvent::Error {
+                session_id: self.session_id,
+                message: format!("Impossible d'ajouter le marqueur de pause : {err}"),
+            });
+        }
+        self.full_markdown.push_str(marker_markdown);
+        Some(TranscriptEvent::MarkerAppended {
+            session_id: self.session_id,
+            path: self.path.clone(),
+            segment_count: self.segment_count,
+            full_markdown: self.full_markdown.clone(),
+        })
     }
 
     fn append_segment(&mut self, offset_ms: u64, raw_text: &str) -> Option<TranscriptEvent> {
@@ -113,7 +149,10 @@ impl ActiveWriterState {
                     });
                 }
             }
-            let initial = format!("{}{}", self.header_markdown, formatted);
+            let initial = format!(
+                "{}{}{}",
+                self.header_markdown, self.pending_markers, formatted
+            );
             if let Err(err) = fs::write(&self.path, initial.as_bytes()) {
                 return Some(TranscriptEvent::Error {
                     session_id: self.session_id,
@@ -121,6 +160,7 @@ impl ActiveWriterState {
                 });
             }
             self.file_created = true;
+            self.pending_markers.clear();
             self.full_markdown = initial;
         } else {
             if let Err(err) = self.append_to_disk(&formatted) {
@@ -240,6 +280,13 @@ impl TranscriptWorker {
         }
     }
 
+    pub fn append_break_marker(&self, session_id: u64, marker_markdown: String) {
+        let _ = self.cmd_tx.send(WorkerCommand::AppendBreakMarker {
+            session_id,
+            marker_markdown,
+        });
+    }
+
     pub fn finish_session(&self, session_id: u64, duration_ms: u64, nudge_count: u32) {
         let _ = self.cmd_tx.send(WorkerCommand::FinishSession {
             session_id,
@@ -316,6 +363,17 @@ fn run_worker_loop(
                             message,
                         });
                     }
+                }
+            }
+            WorkerCommand::AppendBreakMarker {
+                session_id,
+                marker_markdown,
+            } => {
+                let Some(state) = active.as_mut().filter(|s| s.session_id == session_id) else {
+                    continue;
+                };
+                if let Some(event) = state.append_marker(&marker_markdown) {
+                    let _ = event_tx.send(event);
                 }
             }
             WorkerCommand::FinishSession {
@@ -586,6 +644,99 @@ mod tests {
         }
         assert!(saw_finished, "expected SessionFinished event");
         assert!(saw_error, "expected Error event on footer append failure");
+
+        server.join().expect("server");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appends_break_marker_into_single_session_file_and_resumes_segments() {
+        let (api_base_url, server) =
+            spawn_mock_stt_server(vec!["Avant la pause.", "Après la pause."]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "rushknow-transcript-worker-break-marker-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let session_path = dir.join("session.md");
+        let cfg = TranscriptionConfig {
+            enabled: true,
+            api_base_url,
+            model: "test-model".to_string(),
+            ..Default::default()
+        };
+
+        let mut worker = TranscriptWorker::new();
+        let header = format_session_header("2026-12-27 16:00", "Normal", "test-model", Some("fr"));
+        worker.start_session(3, session_path.clone(), header);
+
+        worker.submit_segment(
+            3,
+            AudioSegment {
+                samples: vec![0.1; 1600],
+                offset_ms: 2_000,
+                duration_ms: 100,
+            },
+            cfg.clone(),
+        );
+        match wait_for_event(&worker) {
+            TranscriptEvent::SegmentTranscribed { segment_count, .. } => {
+                assert_eq!(segment_count, 1);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let marker = "---\n*Pause courte (05:00)*\n---\n\n".to_string();
+        worker.append_break_marker(3, marker);
+        match wait_for_event(&worker) {
+            TranscriptEvent::MarkerAppended {
+                session_id,
+                path,
+                segment_count,
+                full_markdown,
+            } => {
+                assert_eq!(session_id, 3);
+                assert_eq!(path, session_path);
+                assert_eq!(segment_count, 1);
+                assert!(full_markdown.contains("Pause courte (05:00)"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        worker.submit_segment(
+            3,
+            AudioSegment {
+                samples: vec![0.2; 1600],
+                offset_ms: 310_000,
+                duration_ms: 100,
+            },
+            cfg,
+        );
+        match wait_for_event(&worker) {
+            TranscriptEvent::SegmentTranscribed { segment_count, .. } => {
+                assert_eq!(segment_count, 2);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        worker.finish_session(3, 320_000, 0);
+        worker.shutdown();
+
+        let content = fs::read_to_string(&session_path).expect("read markdown");
+        let before_pos = content.find("Avant la pause.").expect("before segment");
+        let marker_pos = content.find("Pause courte (05:00)").expect("marker");
+        let after_pos = content.find("Après la pause.").expect("after segment");
+        assert!(before_pos < marker_pos);
+        assert!(marker_pos < after_pos);
+        assert!(content.contains("* Segments : 2"));
+
+        // Verify only one transcript file was created in the directory.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(entries, vec![session_path]);
 
         server.join().expect("server");
         let _ = fs::remove_dir_all(&dir);

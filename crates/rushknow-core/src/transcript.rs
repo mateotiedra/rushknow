@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
+use std::time::Duration;
 
+use crate::config::BreakKind;
 use crate::vad::VadSignal;
 
 /// Configuration controlling how live VAD audio is sliced into transcription segments.
@@ -262,6 +264,16 @@ pub fn format_segment_line(offset_ms: u64, text: &str) -> Option<String> {
     }
     let ts = format_elapsed_timestamp(offset_ms);
     Some(format!("[{ts}] {trimmed}\n\n"))
+}
+
+/// Formats a discreet Markdown marker inserted when a session enters a Rest Break.
+pub fn format_break_marker(kind: BreakKind, duration: Duration) -> String {
+    let label = match kind {
+        BreakKind::Short => "Pause courte",
+        BreakKind::Long => "Pause longue",
+    };
+    let formatted_duration = format_elapsed_timestamp(duration.as_millis() as u64);
+    format!("---\n*{label} ({formatted_duration})*\n---\n\n")
 }
 
 /// Formats the Markdown summary footer appended when a session stops.
