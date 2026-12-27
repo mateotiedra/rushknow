@@ -1,5 +1,8 @@
-window.rushknow-overlay-window {
+window.rushknow-overlay-window,
+window.rushknow-overlay-window.background {
     background-color: transparent;
+    background-image: none;
+    box-shadow: none;
 }
 
 .rushknow-overlay {
@@ -9,7 +12,7 @@ window.rushknow-overlay-window {
     padding: 6px 8px 8px 8px;
     color: #e6e9f2;
     font-family: "Inter", "Cantarell", "Noto Sans", sans-serif;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    box-shadow: none;
     opacity: 0.45;
     transition: opacity 180ms ease, border-color 180ms ease, background-color 180ms ease;
 }
@@ -79,8 +82,11 @@ window.rushknow-overlay-window {
     background: rgba(247, 118, 142, 0.42);
 }
 
-window.rushknow-drag-canvas {
+window.rushknow-drag-canvas,
+window.rushknow-drag-canvas.background {
     background-color: transparent;
+    background-image: none;
+    box-shadow: none;
 }
 
 .rushknow-drag-preview {

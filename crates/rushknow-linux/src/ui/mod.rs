@@ -4,7 +4,7 @@ pub mod transcript;
 
 use gtk4::gdk::Display;
 use gtk4::prelude::WidgetExt;
-use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION};
+use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_USER};
 use rushknow_core::session::SessionState;
 
 const SESSION_STATE_CLASSES: [&str; 5] = [
@@ -111,7 +111,7 @@ pub fn load_css() {
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
-            STYLE_PROVIDER_PRIORITY_APPLICATION,
+            STYLE_PROVIDER_PRIORITY_USER + 1,
         );
     }
 }
