@@ -51,6 +51,7 @@ context.modules = [
             library.name = aec/libspa-aec-webrtc
             monitor.mode = true
             capture.props = {
+                application.name     = "rushknow"
                 node.name            = "rushknow-aec-capture"
                 node.passive         = true
                 stream.restore-props = false
