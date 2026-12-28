@@ -14,8 +14,8 @@ use rushknow_core::config::{OverlayEdge, OverlayPosition};
 use rushknow_core::session::SessionState;
 
 use super::{
-    apply_session_state_class, overlay_break_action, overlay_snooze_visible, session_ui_state,
-    SessionUiSnapshot,
+    apply_css_flag, apply_session_state_class, overlay_snooze_visible, overlay_toggle_control,
+    session_ui_state, think_control_visible, SessionUiSnapshot,
 };
 
 const EDGE_MARGIN: i32 = 12;
@@ -33,7 +33,6 @@ const HORIZONTAL_PILL_H: f64 = 70.0;
 pub struct OverlayCallbacks {
     pub on_toggle: Rc<dyn Fn()>,
     pub on_think: Rc<dyn Fn()>,
-    pub on_break: Rc<dyn Fn()>,
     pub on_snooze: Rc<dyn Fn()>,
     pub on_maximize: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
@@ -115,7 +114,7 @@ pub struct OverlayWindow {
     container: GtkBox,
     state_label: Label,
     toggle_btn: Button,
-    break_btn: Button,
+    think_btn: Button,
     snooze_btn: Button,
 }
 
@@ -227,17 +226,6 @@ impl OverlayWindow {
             think_btn.connect_clicked(move |_| (on_think)());
         }
         content_box.append(&think_btn);
-
-        let break_btn = Button::with_label("☕");
-        break_btn.add_css_class("rushknow-btn");
-        break_btn.add_css_class("rushknow-btn-break");
-        break_btn.set_tooltip_text(Some("Prendre une pause"));
-        break_btn.set_visible(false);
-        {
-            let on_break = Rc::clone(&callbacks.on_break);
-            break_btn.connect_clicked(move |_| (on_break)());
-        }
-        content_box.append(&break_btn);
 
         let snooze_btn = Button::with_label("⏱");
         snooze_btn.add_css_class("rushknow-btn");
@@ -369,7 +357,7 @@ impl OverlayWindow {
             container,
             state_label,
             toggle_btn,
-            break_btn,
+            think_btn,
             snooze_btn,
         }
     }
@@ -378,24 +366,27 @@ impl OverlayWindow {
         let meta = session_ui_state(snapshot.state);
         apply_session_state_class(&self.container, meta.css_class);
         self.state_label
-            .set_text(overlay_state_label(snapshot.state));
+            .set_text(overlay_state_label(snapshot.state, snapshot.focus_enabled));
 
-        if let Some((icon, tooltip)) = overlay_break_action(
+        let (icon, tooltip, is_break_suggested) = overlay_toggle_control(
             snapshot.focus_enabled,
             snapshot.state,
             snapshot.break_suggestion,
-        )
-        {
-            self.break_btn.set_label(icon);
-            self.break_btn.set_tooltip_text(Some(tooltip));
-            self.break_btn.set_visible(true);
-        } else {
-            self.break_btn.set_visible(false);
-        }
-        self.snooze_btn
-            .set_visible(overlay_snooze_visible(snapshot.break_suggestion));
+        );
+        self.toggle_btn.set_label(icon);
+        self.toggle_btn.set_tooltip_text(Some(tooltip));
+        apply_css_flag(
+            &self.toggle_btn,
+            "rushknow-btn-break-suggested",
+            is_break_suggested,
+        );
 
-        self.toggle_btn.set_label(meta.compact_toggle_icon);
+        self.think_btn
+            .set_visible(think_control_visible(snapshot.state));
+        self.snooze_btn.set_visible(overlay_snooze_visible(
+            snapshot.focus_enabled,
+            snapshot.break_suggestion,
+        ));
     }
 
     pub fn present(&self) {
@@ -409,13 +400,19 @@ impl OverlayWindow {
 
 /// Static label shown on the side overlay. Groups live active states under
 /// `"Actif"` so the text never flickers while speaking or during silence.
-fn overlay_state_label(state: SessionState) -> &'static str {
+fn overlay_state_label(state: SessionState, focus_enabled: bool) -> &'static str {
     match state {
         SessionState::Idle => "Prêt",
         SessionState::Listening | SessionState::Speaking | SessionState::Nudging => "Actif",
         SessionState::Thinking => "Réflexion",
-        SessionState::Paused => "En pause",
-        SessionState::OnBreak => "Repos",
+        SessionState::Paused => {
+            if focus_enabled {
+                "En veille"
+            } else {
+                "En pause"
+            }
+        }
+        SessionState::OnBreak => "Pause",
         SessionState::AwaitingResume => "Reprise",
     }
 }
@@ -591,15 +588,19 @@ mod tests {
 
     #[test]
     fn overlay_state_label_stays_static_during_speech_and_silence() {
-        assert_eq!(overlay_state_label(SessionState::Idle), "Prêt");
-        assert_eq!(overlay_state_label(SessionState::Listening), "Actif");
-        assert_eq!(overlay_state_label(SessionState::Speaking), "Actif");
-        assert_eq!(overlay_state_label(SessionState::Nudging), "Actif");
-        assert_eq!(overlay_state_label(SessionState::Thinking), "Réflexion");
-        assert_eq!(overlay_state_label(SessionState::Paused), "En pause");
-        assert_eq!(overlay_state_label(SessionState::OnBreak), "Repos");
+        assert_eq!(overlay_state_label(SessionState::Idle, true), "Prêt");
+        assert_eq!(overlay_state_label(SessionState::Listening, true), "Actif");
+        assert_eq!(overlay_state_label(SessionState::Speaking, true), "Actif");
+        assert_eq!(overlay_state_label(SessionState::Nudging, true), "Actif");
         assert_eq!(
-            overlay_state_label(SessionState::AwaitingResume),
+            overlay_state_label(SessionState::Thinking, true),
+            "Réflexion"
+        );
+        assert_eq!(overlay_state_label(SessionState::Paused, true), "En veille");
+        assert_eq!(overlay_state_label(SessionState::Paused, false), "En pause");
+        assert_eq!(overlay_state_label(SessionState::OnBreak, true), "Pause");
+        assert_eq!(
+            overlay_state_label(SessionState::AwaitingResume, true),
             "Reprise"
         );
     }

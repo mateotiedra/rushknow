@@ -41,7 +41,7 @@ The minimum duration of continuous speech required for speaking to count as a **
 _Avoid_: Minimum speech, debounce, grace
 
 **Nudge**:
-A spoken prompt played to bring the learner's attention back when the **Pause Budget** reaches zero, repeating at regular intervals until speech resumes or the **Session** is paused or stopped.
+A spoken prompt played to bring the learner's attention back when the **Pause Budget** reaches zero, repeating at regular intervals until speech resumes or the **Session** enters a **Rest Break**, **Standby**, or is stopped.
 _Avoid_: Alert, alarm, reminder, ping, warning
 
 **Preset**:
@@ -49,7 +49,7 @@ A named difficulty profile (Strict, Normal, Souple) that determines how quickly 
 _Avoid_: Mode, profile, level, config
 
 **Overlay**:
-The always visible floating indicator shown above study materials during a **Session**, displaying the current state, **Pause Budget**, and manual pause or stop controls.
+The always visible floating indicator shown above study materials during a **Session**, displaying the current state and unified pause/resume, **Thinking Window**, and menu controls.
 _Avoid_: Widget, HUD, pill, bar, popup
 
 **Focus Block**:
@@ -57,8 +57,12 @@ A continuous stretch of active revision within a **Session** bounded by an adapt
 _Avoid_: Pomodoro, work timer, sprint, study block
 
 **Rest Break**:
-A timed recovery period within a **Session** during which speech monitoring and **Nudges** are suspended, distinct from a manual pause or a **Thinking Window**.
-_Avoid_: Pause, break timer, cooldown, timeout
+A timed recovery period within a **Session** initiated when the learner pauses while **Focus Blocks** are enabled, during which speech monitoring and **Nudges** are suspended and a recall cue plays on expiry; resuming before the short break minimum continues the active **Focus Block**.
+_Avoid_: Break timer, cooldown, timeout
+
+**Standby**:
+An untimed, silent suspended state within a **Session** entered automatically after unanswered **Nudges**, after a post-break resume timeout, or when pausing while **Focus Blocks** are disabled.
+_Avoid_: Sleep, idle, manual pause
 
 **Break Suggestion**:
 A non-interruptive offer presented on the **Overlay** and at a natural spoken boundary inviting the learner to start a **Rest Break**, which can be accepted, postponed, or dismissed by continuing to speak.

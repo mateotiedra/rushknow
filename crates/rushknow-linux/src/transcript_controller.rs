@@ -106,14 +106,17 @@ impl TranscriptController {
         }
     }
 
-    pub fn on_break_started(
+    pub fn on_break_started(&mut self, cfg: &TranscriptionConfig) {
+        self.flush_pending_segment(cfg);
+        self.on_break = true;
+    }
+
+    pub fn append_break_marker(
         &mut self,
         cfg: &TranscriptionConfig,
         kind: BreakKind,
         duration: Duration,
     ) {
-        self.flush_pending_segment(cfg);
-        self.on_break = true;
         if let Some(session_id) = self.active_session_id {
             if cfg.is_ready() {
                 let marker = format_break_marker(kind, duration);
@@ -504,8 +507,9 @@ mod tests {
         controller.on_audio_tick(Duration::from_millis(500), &chunk, VadSignal::Speech, &cfg);
         assert_eq!(requests_seen.load(Ordering::Acquire), 0);
 
-        // Entering a short break must flush the pending segment and queue the break marker.
-        controller.on_break_started(&cfg, BreakKind::Short, Duration::from_secs(5 * 60));
+        // Entering a short break must flush the pending segment without writing a marker yet.
+        controller.on_break_started(&cfg);
+        controller.append_break_marker(&cfg, BreakKind::Short, Duration::from_secs(5 * 60));
 
         // Feed multiple seconds of speech and silence during the Rest Break: zero segments emitted.
         for _ in 0..4 {
@@ -536,7 +540,8 @@ mod tests {
         // Resume next Focus Block and also record a long break marker check on the same file.
         controller.on_break_ended();
         controller.on_audio_tick(Duration::from_millis(500), &chunk, VadSignal::Speech, &cfg);
-        controller.on_break_started(&cfg, BreakKind::Long, Duration::from_secs(15 * 60));
+        controller.on_break_started(&cfg);
+        controller.append_break_marker(&cfg, BreakKind::Long, Duration::from_secs(15 * 60));
 
         let wait_start = Instant::now();
         while wait_start.elapsed() < Duration::from_secs(5) {
@@ -564,6 +569,74 @@ mod tests {
         let m2 = content.find("Pause longue (15:00)").expect("long marker");
         assert!(b1 < m1 && m1 < b2 && b2 < m2);
         assert!(content.contains("* Segments : 2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_interruption_omits_break_marker_from_transcript() {
+        use std::thread;
+        use std::time::Instant;
+
+        let (api_base_url, server, _requests_seen) =
+            crate::transcript::worker::spawn_mock_stt_server_counted(vec![
+                "Avant.",
+                "Apres.",
+            ]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "rushknow-controller-short-break-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = TranscriptionConfig {
+            enabled: true,
+            api_base_url,
+            model: "test-model".to_string(),
+            output_dir: Some(dir.display().to_string()),
+            ..Default::default()
+        };
+
+        let mut controller = TranscriptController::new(&cfg);
+        controller.on_revision_started(&cfg, Preset::Normal);
+
+        let chunk = vec![0.2f32; 8_000];
+        controller.on_audio_tick(Duration::from_millis(500), &chunk, VadSignal::Speech, &cfg);
+
+        // Short interruption: on_break_started followed by on_break_ended without append_break_marker.
+        controller.on_break_started(&cfg);
+        controller.on_break_ended();
+
+        controller.on_audio_tick(Duration::from_millis(500), &chunk, VadSignal::Speech, &cfg);
+        controller.on_audio_tick(
+            Duration::from_millis(1000),
+            &vec![0.0; 16_000],
+            VadSignal::Silence,
+            &cfg,
+        );
+
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(5) {
+            controller.drain_events(&cfg);
+            if controller.view_state().content.contains("Apres.") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        controller.shutdown(&cfg);
+        server.join().expect("server");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let content = fs::read_to_string(&entries[0]).expect("read transcript");
+        assert!(content.contains("Avant."));
+        assert!(content.contains("Apres."));
+        assert!(!content.contains("Pause courte"));
+        assert!(!content.contains("Pause longue"));
 
         let _ = fs::remove_dir_all(&dir);
     }

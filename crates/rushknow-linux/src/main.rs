@@ -54,11 +54,11 @@ enum CliCommand {
         /// Durée en secondes (par défaut selon le preset actif)
         seconds: Option<u64>,
     },
-    /// Démarre une pause de récupération immédiatement
+    /// Démarre la pause unifiée (pause chronométrée si les blocs de focus sont actifs, veille sinon)
     Break,
     /// Reporte une suggestion de pause active (cooldown snooze)
     Snooze,
-    /// Met la session active en pause
+    /// Démarre la pause unifiée (pause chronométrée si les blocs de focus sont actifs, veille sinon)
     Pause,
     /// Arrête la session en cours
     Stop,
@@ -174,33 +174,24 @@ impl AppState {
         self.refresh_overlay();
     }
 
-    fn take_break(&mut self) {
-        self.player.stop();
-        let events = self.session.start_break();
-        self.handle_session_events(&events);
-        self.refresh_overlay();
-    }
-
     fn snooze(&mut self) {
         self.session.snooze();
         self.refresh_overlay();
-    }
-
-    fn toggle_break(&mut self) {
-        match self.session.state() {
-            SessionState::OnBreak | SessionState::AwaitingResume => {
-                let events = self.session.resume();
-                self.handle_session_events(&events);
-                self.refresh_overlay();
-            }
-            _ => self.take_break(),
-        }
     }
 
     fn handle_session_events(&mut self, events: &[SessionEvent]) {
         let has_break_suggestion = events
             .iter()
             .any(|event| matches!(event, SessionEvent::BreakSuggested { .. }));
+        let break_expired = events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::StateChanged {
+                    from: SessionState::OnBreak,
+                    to: SessionState::AwaitingResume,
+                }
+            )
+        });
         for event in events {
             match *event {
                 SessionEvent::PreAlert => {
@@ -219,13 +210,28 @@ impl AppState {
                     self.transcript
                         .flush_pending_segment(&self.config.transcription);
                 }
-                SessionEvent::BreakStarted { kind, duration } => {
+                SessionEvent::BreakStarted { .. } => {
                     self.transcript
-                        .on_break_started(&self.config.transcription, kind, duration);
+                        .on_break_started(&self.config.transcription);
+                }
+                SessionEvent::BreakConfirmed { kind, duration } => {
+                    self.transcript.append_break_marker(
+                        &self.config.transcription,
+                        kind,
+                        duration,
+                    );
                 }
                 SessionEvent::BreakEnded => {
                     self.transcript.on_break_ended();
-                    self.player.play_break_end();
+                    if break_expired {
+                        self.player.play_break_end();
+                    }
+                }
+                SessionEvent::StateChanged {
+                    from: SessionState::OnBreak,
+                    ..
+                } => {
+                    self.transcript.on_break_ended();
                 }
                 SessionEvent::FocusBlockStarted { .. } => {
                     self.transcript.on_break_ended();
@@ -242,15 +248,27 @@ impl AppState {
                 .on_revision_started(&self.config.transcription, self.session.preset());
             self.refresh_transcript_window();
         }
-        self.session.start_thinking(seconds.map(Duration::from_secs));
+        let events = self.session.start_thinking(seconds.map(Duration::from_secs));
+        self.handle_session_events(&events);
         self.refresh_overlay();
     }
 
     fn pause(&mut self) {
         self.player.stop();
-        self.session.pause();
-        self.transcript
-            .flush_pending_segment(&self.config.transcription);
+        let events = self.session.pause();
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::StateChanged {
+                    to: SessionState::Paused,
+                    ..
+                }
+            )
+        }) {
+            self.transcript
+                .flush_pending_segment(&self.config.transcription);
+        }
+        self.handle_session_events(&events);
         self.refresh_overlay();
     }
 
@@ -536,10 +554,6 @@ fn main() -> std::process::ExitCode {
             let state = Rc::clone(&state_for_activate);
             Rc::new(move || state.borrow_mut().think(None))
         };
-        let on_break: Rc<dyn Fn()> = {
-            let state = Rc::clone(&state_for_activate);
-            Rc::new(move || state.borrow_mut().toggle_break())
-        };
         let on_snooze: Rc<dyn Fn()> = {
             let state = Rc::clone(&state_for_activate);
             Rc::new(move || state.borrow_mut().snooze())
@@ -585,6 +599,7 @@ fn main() -> std::process::ExitCode {
             let state = Rc::clone(&state_for_activate);
             let on_toggle = Rc::clone(&on_toggle);
             let on_think = Rc::clone(&on_think);
+            let on_snooze = Rc::clone(&on_snooze);
             let on_stop = Rc::clone(&on_stop);
             let on_open_transcript = Rc::clone(&on_transcript);
             let app_weak = app.downgrade();
@@ -629,6 +644,7 @@ fn main() -> std::process::ExitCode {
                     SettingsCallbacks {
                         on_toggle: Rc::clone(&on_toggle),
                         on_think: Rc::clone(&on_think),
+                        on_snooze: Rc::clone(&on_snooze),
                         on_stop: Rc::clone(&on_stop),
                         on_preset_change: Rc::new(move |new_preset| {
                             state_for_preset.borrow_mut().set_preset(new_preset);
@@ -662,7 +678,6 @@ fn main() -> std::process::ExitCode {
             OverlayCallbacks {
                 on_toggle,
                 on_think,
-                on_break,
                 on_snooze,
                 on_maximize,
                 on_quit,
@@ -715,7 +730,7 @@ fn main() -> std::process::ExitCode {
                             s.status_text()
                         }
                         IpcCommand::Break => {
-                            s.take_break();
+                            s.pause();
                             s.status_text()
                         }
                         IpcCommand::Snooze => {

@@ -372,27 +372,35 @@ fn recovery_floor_restored_when_speech_resumes_after_nudge() {
 
 #[test]
 fn pause_resume_and_stop_lifecycle() {
+    use rushknow_core::BreakKind;
+
     let mut session = Session::new(Preset::Normal);
     session.start();
     session.tick(secs(4), VadSignal::Silence);
     assert_eq!(session.remaining_budget(), secs(16));
 
-    // Pause preserves budget and ignores ticks.
+    // Unified pause with Focus Blocks enabled enters a timed Rest Break and preserves budget.
     assert_eq!(
         session.pause(),
-        vec![SessionEvent::StateChanged {
-            from: SessionState::Listening,
-            to: SessionState::Paused,
-        }]
+        vec![
+            SessionEvent::StateChanged {
+                from: SessionState::Listening,
+                to: SessionState::OnBreak,
+            },
+            SessionEvent::BreakStarted {
+                kind: BreakKind::Short,
+                duration: secs(5 * 60),
+            },
+        ]
     );
     assert!(session.tick(secs(30), VadSignal::Silence).is_empty());
     assert_eq!(session.remaining_budget(), secs(16));
 
-    // Resume returns to Listening with preserved budget.
+    // Resume before short_break_floor returns to Listening with preserved budget and no marker.
     assert_eq!(
         session.resume(),
         vec![SessionEvent::StateChanged {
-            from: SessionState::Paused,
+            from: SessionState::OnBreak,
             to: SessionState::Listening,
         }]
     );
@@ -415,6 +423,8 @@ fn pause_resume_and_stop_lifecycle() {
 
 #[test]
 fn pause_during_nudging_stops_nudge_repetition() {
+    use rushknow_core::BreakKind;
+
     let mut session = Session::new(Preset::Strict);
     session.start();
     session.tick(Preset::Strict.config().grace_period, VadSignal::Silence);
@@ -423,10 +433,16 @@ fn pause_during_nudging_stops_nudge_repetition() {
     let ev = session.pause();
     assert_eq!(
         ev,
-        vec![SessionEvent::StateChanged {
-            from: SessionState::Nudging,
-            to: SessionState::Paused,
-        }]
+        vec![
+            SessionEvent::StateChanged {
+                from: SessionState::Nudging,
+                to: SessionState::OnBreak,
+            },
+            SessionEvent::BreakStarted {
+                kind: BreakKind::Short,
+                duration: secs(5 * 60),
+            },
+        ]
     );
     assert_eq!(session.nudge_count(), 0);
     assert!(session.tick(secs(60), VadSignal::Silence).is_empty());
@@ -1006,23 +1022,31 @@ fn focus_block_advances_during_active_states_freezes_on_pause_and_resets_after_l
     session.tick(secs(20), VadSignal::Silence);
     assert_eq!(session.focus_block_elapsed(), secs(45));
 
-    // Manual pause freezes the block clock.
+    // Unified pause enters OnBreak and freezes the block clock.
     session.pause();
-    assert_eq!(session.state(), SessionState::Paused);
+    assert_eq!(session.state(), SessionState::OnBreak);
     session.tick(secs(60), VadSignal::Silence);
     assert_eq!(session.focus_block_elapsed(), secs(45));
 
-    // Resuming after a short pause (< 5 min default floor) preserves block progress.
-    session.resume();
+    // Resuming after a short interruption (< 5 min default floor) preserves block progress.
+    let short_res = session.resume();
+    assert!(short_res.iter().all(|e| !matches!(e, SessionEvent::BreakConfirmed { .. } | SessionEvent::BreakEnded)));
     assert_eq!(session.state(), SessionState::Listening);
     assert_eq!(session.focus_block_elapsed(), secs(45));
+    assert_eq!(session.focus_block_number(), 1);
 
-    // Resuming after a pause >= short break floor (5 min) resets the Focus Block.
+    // Letting a pause reach the full short break floor (5 min) confirms it and resets the block.
     session.pause();
-    session.tick(secs(5 * 60), VadSignal::Silence);
+    let end_ev = session.tick(secs(5 * 60), VadSignal::Silence);
+    assert!(end_ev.iter().any(|e| matches!(e, SessionEvent::BreakConfirmed { .. })));
+    assert!(end_ev.contains(&SessionEvent::BreakEnded));
+    assert_eq!(session.state(), SessionState::AwaitingResume);
     session.resume();
     assert_eq!(session.state(), SessionState::Listening);
     assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    // Block 1 was only 45s (< min_block 20m), so block number stays 1 and cycle stays 0.
+    assert_eq!(session.focus_block_number(), 1);
+    assert_eq!(session.completed_blocks_in_cycle(), 0);
     assert_eq!(
         session.remaining_budget(),
         session.preset_config().grace_period
@@ -1053,7 +1077,8 @@ fn manual_break_scales_duration_ignores_vad_and_schedules_long_break_every_n_blo
     assert_eq!(session.state(), SessionState::OnBreak);
     assert_eq!(session.break_kind(), Some(BreakKind::Short));
     assert_eq!(session.break_remaining(), secs(6 * 60));
-    assert_eq!(session.completed_blocks_in_cycle(), 1);
+    // Cycle count only increments once the break is confirmed.
+    assert_eq!(session.completed_blocks_in_cycle(), 0);
     assert!(!session.is_active());
 
     // During OnBreak, speech and silence VAD input and nudges are completely ignored.
@@ -1068,44 +1093,71 @@ fn manual_break_scales_duration_ignores_vad_and_schedules_long_break_every_n_blo
     assert_eq!(session.nudge_count(), nudges_before);
     assert_eq!(session.break_remaining(), secs(4 * 60));
 
-    // Pause does not cancel a Rest Break.
+    // Pause while already OnBreak is a no-op.
     assert!(session.pause().is_empty());
     assert_eq!(session.state(), SessionState::OnBreak);
 
-    // Explicit early resume ends the break and starts block 2 with a fresh grace period.
-    let early = session.end_break();
-    assert!(early.contains(&SessionEvent::BreakEnded));
-    assert!(early.contains(&SessionEvent::FocusBlockStarted { block_number: 2 }));
+    // Resuming at 2 min (< 5 min floor) is a short interruption: block 1 continues.
+    let short_ev = session.end_break();
+    assert!(short_ev.contains(&SessionEvent::StateChanged {
+        from: SessionState::OnBreak,
+        to: SessionState::Listening,
+    }));
+    assert!(short_ev.iter().all(|e| !matches!(e, SessionEvent::BreakConfirmed { .. } | SessionEvent::BreakEnded)));
+    assert_eq!(session.focus_block_number(), 1);
+    assert_eq!(session.completed_blocks_in_cycle(), 0);
+    assert_eq!(session.focus_block_elapsed(), secs(30 * 60));
+
+    // Pause again and wait 5 min (>= floor), then resume early -> confirms break and starts block 2.
+    session.start_break();
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    let early_confirmed = session.end_break();
+    assert!(early_confirmed.contains(&SessionEvent::BreakConfirmed {
+        kind: BreakKind::Short,
+        duration: secs(5 * 60),
+    }));
+    assert!(early_confirmed.contains(&SessionEvent::BreakEnded));
+    assert!(early_confirmed.contains(&SessionEvent::FocusBlockStarted { block_number: 2 }));
     assert_eq!(session.state(), SessionState::Listening);
     assert_eq!(session.focus_block_number(), 2);
+    assert_eq!(session.completed_blocks_in_cycle(), 1);
     assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
     assert_eq!(
         session.remaining_budget(),
         session.preset_config().grace_period
     );
 
-    // Block 2: manual break before minimum work duration (2 min) clamps to 5 min floor.
-    session.tick(secs(2 * 60), VadSignal::Speech);
+    // Block 2: complete 20 min so it counts for the cycle, then let 5 min break expire.
+    session.tick(secs(20 * 60), VadSignal::Speech);
     let b2 = session.start_break();
     assert!(b2.contains(&SessionEvent::BreakStarted {
         kind: BreakKind::Short,
         duration: secs(5 * 60),
     }));
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::AwaitingResume);
     assert_eq!(session.completed_blocks_in_cycle(), 2);
-    // Resume via resume() also ends break early.
     session.resume();
     assert_eq!(session.state(), SessionState::Listening);
     assert_eq!(session.focus_block_number(), 3);
 
-    // Block 3: completing the 3rd block triggers a 15 min Long break and resets cycle after.
+    // Block 3: completing the 3rd eligible block triggers a 15 min Long break.
+    session.tick(secs(20 * 60), VadSignal::Speech);
     let b3 = session.start_break();
     assert!(b3.contains(&SessionEvent::BreakStarted {
         kind: BreakKind::Long,
         duration: secs(15 * 60),
     }));
     assert_eq!(session.break_kind(), Some(BreakKind::Long));
-    assert_eq!(session.completed_blocks_in_cycle(), 3);
-    session.end_break();
+    assert_eq!(session.completed_blocks_in_cycle(), 2);
+    // Early resume after 5 min (>= floor) confirms Long break, resets cycle, starts block 4.
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    let b3_end = session.end_break();
+    assert!(b3_end.contains(&SessionEvent::BreakConfirmed {
+        kind: BreakKind::Long,
+        duration: secs(5 * 60),
+    }));
+    assert!(b3_end.contains(&SessionEvent::FocusBlockStarted { block_number: 4 }));
     assert_eq!(session.completed_blocks_in_cycle(), 0);
     assert_eq!(session.focus_block_number(), 4);
 }
@@ -1115,11 +1167,14 @@ fn break_expiry_enters_awaiting_resume_without_nudges_and_resumes_or_pauses_on_t
     let mut session = Session::new(Preset::Normal);
     let warmup = session.preset_config().warmup_threshold;
     session.start();
+    // Work 20 min so block 1 is eligible to advance the cycle.
+    session.tick(secs(20 * 60), VadSignal::Speech);
     session.start_break();
     assert_eq!(session.state(), SessionState::OnBreak);
 
     // Exhaust the 5-minute short break countdown.
     let end_ev = session.tick(secs(5 * 60), VadSignal::Silence);
+    assert!(end_ev.iter().any(|e| matches!(e, SessionEvent::BreakConfirmed { .. })));
     assert!(end_ev.contains(&SessionEvent::BreakEnded));
     assert!(end_ev.contains(&SessionEvent::StateChanged {
         from: SessionState::OnBreak,
@@ -1154,7 +1209,8 @@ fn break_expiry_enters_awaiting_resume_without_nudges_and_resumes_or_pauses_on_t
         session.preset_config().grace_period
     );
 
-    // Second break: exceeding post-break idle timeout transitions cleanly to Paused.
+    // Second eligible break: exceeding post-break idle timeout transitions cleanly to Paused (Standby).
+    session.tick(secs(20 * 60), VadSignal::Speech);
     session.start_break();
     session.tick(secs(5 * 60), VadSignal::Silence);
     assert_eq!(session.state(), SessionState::AwaitingResume);
@@ -1167,14 +1223,15 @@ fn break_expiry_enters_awaiting_resume_without_nudges_and_resumes_or_pauses_on_t
     assert_eq!(session.nudge_count(), 0);
 
     // Explicit resume from AwaitingResume also starts next Focus Block with fresh grace period.
-    // This 3rd break is a 15-minute long break.
+    // This 3rd eligible break is a 15-minute long break.
     session.resume();
+    session.tick(secs(20 * 60), VadSignal::Speech);
     session.start_break();
     session.tick(secs(15 * 60), VadSignal::Silence);
     assert_eq!(session.state(), SessionState::AwaitingResume);
+    assert_eq!(session.completed_blocks_in_cycle(), 0);
     let resume_ev = session.resume();
     assert!(resume_ev.contains(&SessionEvent::FocusBlockStarted { block_number: 3 }));
-    assert_eq!(session.completed_blocks_in_cycle(), 0);
     assert_eq!(session.state(), SessionState::Listening);
     assert_eq!(
         session.remaining_budget(),
@@ -1750,7 +1807,7 @@ fn auto_pause_freezes_block_timer_records_drift_evidence_and_long_pause_resets_b
         BreakSuggestionState::Active
     );
 
-    // Long manual pause (>= 5m) resets Focus Block AND Focus Drift baseline and evidence.
+    // Confirmed pause (>= 5m) resets Focus Block AND Focus Drift baseline and evidence.
     session.pause();
     session.tick(secs(5 * 60), VadSignal::Silence);
     session.resume();
@@ -1900,4 +1957,87 @@ fn post_break_idle_timeout_resets_focus_drift_and_stale_break_state() {
     assert_eq!(snap.baseline.avg_burst_duration, None);
     assert_eq!(snap.baseline.speech_ratio, None);
     assert!(!snap.auto_pause_evidence);
+}
+
+#[test]
+fn pause_with_focus_disabled_enters_standby_without_countdown() {
+    use rushknow_core::FocusConfig;
+
+    let cfg = FocusConfig {
+        enabled: false,
+        ..FocusConfig::default()
+    };
+    let mut session = Session::new_with_focus(Preset::Normal, 1, cfg);
+    session.start();
+    session.tick(secs(4), VadSignal::Silence);
+    let before = session.remaining_budget();
+
+    let ev = session.pause();
+    assert_eq!(
+        ev,
+        vec![SessionEvent::StateChanged {
+            from: SessionState::Listening,
+            to: SessionState::Paused,
+        }]
+    );
+    assert_eq!(session.state(), SessionState::Paused);
+    assert_eq!(session.break_remaining(), Duration::ZERO);
+    assert_eq!(session.break_kind(), None);
+    assert!(session.tick(secs(120), VadSignal::Silence).is_empty());
+    assert_eq!(session.remaining_budget(), before);
+}
+
+#[test]
+fn early_pause_before_min_block_on_block_three_stays_short_and_restarts_block() {
+    use rushknow_core::BreakKind;
+
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+
+    // Complete 2 eligible blocks (20 min each + 5 min break).
+    for _ in 0..2 {
+        session.tick(secs(20 * 60), VadSignal::Speech);
+        session.pause();
+        session.tick(secs(5 * 60), VadSignal::Silence);
+        session.resume();
+    }
+    assert_eq!(session.completed_blocks_in_cycle(), 2);
+    assert_eq!(session.focus_block_number(), 3);
+
+    // Pause only 3 minutes into block 3 (< 20 min minimum): must NOT launch a 15-min long break.
+    session.tick(secs(3 * 60), VadSignal::Speech);
+    let ev = session.pause();
+    assert!(ev.contains(&SessionEvent::BreakStarted {
+        kind: BreakKind::Short,
+        duration: secs(5 * 60),
+    }));
+    assert_eq!(session.break_kind(), Some(BreakKind::Short));
+
+    // Completing the 5 min break restarts block 3 at 0 without advancing the cycle.
+    session.tick(secs(5 * 60), VadSignal::Silence);
+    assert_eq!(session.state(), SessionState::AwaitingResume);
+    assert_eq!(session.completed_blocks_in_cycle(), 2);
+    session.resume();
+    assert_eq!(session.focus_block_number(), 3);
+    assert_eq!(session.focus_block_elapsed(), Duration::ZERO);
+    assert_eq!(session.completed_blocks_in_cycle(), 2);
+}
+
+#[test]
+fn disabling_focus_config_while_on_break_transitions_to_standby() {
+    use rushknow_core::FocusConfig;
+
+    let mut session = Session::new(Preset::Normal);
+    session.start();
+    session.pause();
+    assert_eq!(session.state(), SessionState::OnBreak);
+
+    session.set_focus_config(FocusConfig {
+        enabled: false,
+        ..FocusConfig::default()
+    });
+    assert_eq!(session.state(), SessionState::Paused);
+    assert_eq!(session.break_kind(), None);
+    assert_eq!(session.break_remaining(), Duration::ZERO);
+    assert_eq!(session.break_elapsed(), Duration::ZERO);
 }

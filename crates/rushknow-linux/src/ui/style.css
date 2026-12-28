@@ -170,6 +170,14 @@ window.rushknow-drag-canvas.background {
     background-color: #e0af68;
 }
 
+.state-on-break .rushknow-budget progress {
+    background-color: #7dcfff;
+}
+
+.state-awaiting-resume .rushknow-budget progress {
+    background-color: #73daca;
+}
+
 .rushknow-btn {
     background: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -198,6 +206,17 @@ window.rushknow-drag-canvas.background {
 
 .rushknow-btn-primary:hover {
     background: rgba(122, 162, 247, 0.36);
+}
+
+.rushknow-btn-break-suggested {
+    background: rgba(125, 207, 255, 0.24);
+    border-color: rgba(125, 207, 255, 0.65);
+    color: #e6f7ff;
+}
+
+.rushknow-btn-break-suggested:hover {
+    background: rgba(125, 207, 255, 0.38);
+    border-color: rgba(125, 207, 255, 0.85);
 }
 
 .rushknow-btn-stop {

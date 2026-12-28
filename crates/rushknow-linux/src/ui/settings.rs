@@ -19,9 +19,10 @@ use rushknow_core::preset::Preset;
 use rushknow_core::session::SessionState;
 
 use super::{
-    apply_momentum_class, apply_pre_alert_class, apply_session_state_class,
+    apply_css_flag, apply_momentum_class, apply_pre_alert_class, apply_session_state_class,
     drift_sensitivity_description, drift_sensitivity_label, focus_mode_description,
-    focus_mode_label, momentum_css_class, session_ui_state,
+    focus_mode_label, format_countdown, momentum_css_class, overlay_snooze_visible,
+    session_state_label, session_ui_state, settings_toggle_control, think_control_visible,
     FocusSettingsVisibility, SessionUiSnapshot, TranscriptIndicatorState,
 };
 use crate::transcript::client::check_server_connection;
@@ -50,6 +51,7 @@ impl Default for AudioDiagnostics {
 pub struct SettingsCallbacks {
     pub on_toggle: Rc<dyn Fn()>,
     pub on_think: Rc<dyn Fn()>,
+    pub on_snooze: Rc<dyn Fn()>,
     pub on_stop: Rc<dyn Fn()>,
     pub on_preset_change: Rc<dyn Fn(Preset)>,
     pub on_focus_change: Rc<dyn Fn(FocusConfig)>,
@@ -65,6 +67,8 @@ pub struct SettingsWindow {
     state_label: Label,
     budget_bar: ProgressBar,
     toggle_btn: Button,
+    snooze_btn: Button,
+    think_btn: Button,
     stop_btn: Button,
     transcript_btn: Button,
 }
@@ -131,12 +135,23 @@ impl SettingsWindow {
         toggle_btn.add_css_class("rushknow-btn");
         toggle_btn.add_css_class("rushknow-btn-primary");
         toggle_btn.set_hexpand(true);
-        toggle_btn.set_tooltip_text(Some("Démarrer / Pause"));
+        toggle_btn.set_tooltip_text(Some("Démarrer la session"));
         {
             let on_toggle = Rc::clone(&callbacks.on_toggle);
             toggle_btn.connect_clicked(move |_| (on_toggle)());
         }
         controls_row.append(&toggle_btn);
+
+        let snooze_btn = Button::with_label("⏱ Reporter");
+        snooze_btn.add_css_class("rushknow-btn");
+        snooze_btn.add_css_class("rushknow-btn-snooze");
+        snooze_btn.set_tooltip_text(Some("Reporter la pause (snooze)"));
+        snooze_btn.set_visible(false);
+        {
+            let on_snooze = Rc::clone(&callbacks.on_snooze);
+            snooze_btn.connect_clicked(move |_| (on_snooze)());
+        }
+        controls_row.append(&snooze_btn);
 
         let think_btn = Button::with_label("💭 Réfléchir");
         think_btn.add_css_class("rushknow-btn");
@@ -321,6 +336,8 @@ impl SettingsWindow {
             state_label,
             budget_bar,
             toggle_btn,
+            snooze_btn,
+            think_btn,
             stop_btn,
             transcript_btn,
         }
@@ -340,19 +357,46 @@ impl SettingsWindow {
         );
         if snapshot.state == SessionState::Thinking {
             if let Some(remaining) = snapshot.thinking_remaining {
-                let secs = remaining.as_secs_f64().ceil() as u64;
-                self.state_label.set_text(&format!("Réflexion ({secs} s)"));
+                self.state_label
+                    .set_text(&format!("Réflexion ({})", format_countdown(remaining)));
             } else {
                 self.state_label.set_text(meta.label);
             }
             self.budget_bar
                 .set_fraction(snapshot.thinking_progress.clamp(0.0, 1.0));
+        } else if snapshot.state == SessionState::OnBreak {
+            if let Some(remaining) = snapshot.break_remaining {
+                self.state_label
+                    .set_text(&format!("Pause ({})", format_countdown(remaining)));
+            } else {
+                self.state_label.set_text(meta.label);
+            }
+            self.budget_bar
+                .set_fraction(snapshot.break_progress.clamp(0.0, 1.0));
         } else {
-            self.state_label.set_text(meta.label);
+            self.state_label
+                .set_text(session_state_label(snapshot.state, snapshot.focus_enabled));
             self.budget_bar
                 .set_fraction(snapshot.budget_ratio.clamp(0.0, 1.0));
         }
-        self.toggle_btn.set_label(meta.menu_toggle_label);
+        let (toggle_label, toggle_tooltip, is_break_suggested) = settings_toggle_control(
+            snapshot.focus_enabled,
+            snapshot.state,
+            snapshot.break_suggestion,
+        );
+        self.toggle_btn.set_label(toggle_label);
+        self.toggle_btn.set_tooltip_text(Some(toggle_tooltip));
+        apply_css_flag(
+            &self.toggle_btn,
+            "rushknow-btn-break-suggested",
+            is_break_suggested,
+        );
+        self.snooze_btn.set_visible(overlay_snooze_visible(
+            snapshot.focus_enabled,
+            snapshot.break_suggestion,
+        ));
+        self.think_btn
+            .set_visible(think_control_visible(snapshot.state));
         self.stop_btn.set_sensitive(meta.stop_enabled);
     }
 
